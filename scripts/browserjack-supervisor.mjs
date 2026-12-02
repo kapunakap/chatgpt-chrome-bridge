@@ -6,7 +6,7 @@ import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { inspectRuntime, writeApproval } from "./browserjack-fingerprint.mjs";
+import { inspectRuntime, signedBrowserServicePaths } from "./browserjack-fingerprint.mjs";
 import { resolveRuntime } from "./browserjack-runtime.mjs";
 import { bootstrapGuidance, addGuidance, missingVersionedClient } from "./browserjack-guidance.mjs";
 
@@ -118,7 +118,7 @@ export async function runtimeChangeStamp({
     join(pluginPath, "scripts/extension-ids.json"),
     join(pluginPath, "scripts/extension-id.json"),
     join(pluginPath, "scripts/browser-client.mjs"),
-    join(pluginPath, "scripts/browser-service.mjs"),
+    ...signedBrowserServicePaths(appPath),
     join(pluginPath, "extension-host/macos", arch, "ChatGPT for Chrome"),
     manifestPath,
   ];
@@ -273,7 +273,6 @@ function runtimeEnvironment(base, runtime) {
     BROWSER_USE_AVAILABLE_BACKENDS: runtime.availableBackends,
     BROWSER_USE_TINYSKY_ENABLED: runtime.tinyskyEnabled ?? "0",
   };
-  delete env.BROWSERJACK_ALLOW_UNAPPROVED_CANDIDATE;
   return env;
 }
 
@@ -712,13 +711,16 @@ async function main() {
     blockedRetryable = false;
     blockedRetryAt = 0;
     try {
+      if (!snapshot.approved) {
+        await setBlocked(`Unapproved browser runtime fingerprint: ${snapshot.fingerprint}. Run bash scripts/review-browserjack-update.sh.`);
+        return;
+      }
       let candidateRuntime;
       try {
         candidateRuntime = await resolveRuntime({
           appPath,
           manifestPath,
           approvalsFile,
-          allowUnapproved: true,
         });
       } catch (error) {
         await setBlocked(`signed runtime resolution failed: ${error.message}`, true);
@@ -736,15 +738,10 @@ async function main() {
       }
 
       const latest = await inspectRuntime({ appPath, manifestPath, approvalsFile });
-      if (runtimeGeneration(latest) !== runtimeGeneration(snapshot)) {
+      if (!latest.approved || runtimeGeneration(latest) !== runtimeGeneration(snapshot)) {
         await setBlocked("ChatGPT.app changed again during live revalidation");
         return;
       }
-      if (!latest.approved) {
-        await writeApproval(approvalsFile, latest);
-        process.stderr.write(`browserjack: locally approved exact runtime ${latest.fingerprint} after live self-test\n`);
-      }
-
       await applySuccessfulRevalidation(activeSnapshot, latest, {
         requestOuterRestart: () => requestOuterRestart(latest),
         restartChildInProcess: async () => {

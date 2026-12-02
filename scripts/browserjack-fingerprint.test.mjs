@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -9,7 +9,9 @@ import {
   baselineMatch,
   fingerprintDigest,
   loadApprovals,
+  resolveSignedBrowserServicePath,
   resolveVerifiedBuildsFile,
+  signedBrowserServicePaths,
   validateIdentity,
   writeApproval,
 } from "./browserjack-fingerprint.mjs";
@@ -51,6 +53,38 @@ test("version and build metadata do not change the content fingerprint", () => {
     fingerprintDigest(snapshot()),
     fingerprintDigest(snapshot({ appVersion: "2.0", buildVersion: "99", pluginVersion: "2.0" })),
   );
+});
+
+test("resolves the browser service from either signed plugin layout", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "browserjack-service-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const app = join(root, "ChatGPT.app");
+  const [legacy, shared] = signedBrowserServicePaths(app);
+  await mkdir(dirname(shared), { recursive: true });
+  await assert.rejects(resolveSignedBrowserServicePath(app), /Browser service is missing/);
+
+  await writeFile(shared, "shared service");
+  assert.equal(await resolveSignedBrowserServicePath(app), await realpath(shared));
+
+  await mkdir(dirname(legacy), { recursive: true });
+  await writeFile(legacy, "legacy service");
+  assert.equal(await resolveSignedBrowserServicePath(app), await realpath(legacy));
+
+  await rm(legacy);
+  await symlink(join(root, "missing"), legacy);
+  await assert.rejects(resolveSignedBrowserServicePath(app), /not a regular file/);
+});
+
+test("rejects browser service paths that resolve outside the signed resources", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "browserjack-service-containment-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const app = join(root, "ChatGPT.app");
+  const [, shared] = signedBrowserServicePaths(app);
+  const scripts = dirname(shared);
+  await mkdir(dirname(scripts), { recursive: true });
+  await writeFile(join(root, "browser-service.mjs"), "outside");
+  await symlink(root, scripts, "dir");
+  await assert.rejects(resolveSignedBrowserServicePath(app), /escapes its trusted root/);
 });
 
 test("verified-build path defaults under CODEX_HOME and rejects invalid overrides", () => {

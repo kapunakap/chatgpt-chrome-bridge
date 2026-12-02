@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmod,
+  lstat,
   mkdir,
   open,
   readFile,
@@ -218,6 +219,29 @@ function assertContained(root, candidate, label) {
   }
 }
 
+export function signedBrowserServicePaths(appPath) {
+  const plugins = join(appPath, "Contents/Resources/plugins/openai-bundled/plugins");
+  return ["chrome", "browser"].map((name) => join(plugins, name, "scripts/browser-service.mjs"));
+}
+
+export async function resolveSignedBrowserServicePath(appPath) {
+  const resources = await realpath(join(appPath, "Contents/Resources"));
+  for (const candidate of signedBrowserServicePaths(appPath)) {
+    let details;
+    try {
+      details = await lstat(candidate);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    if (!details.isFile()) throw new Error(`Signed browser service is not a regular file: ${candidate}`);
+    const resolved = await realpath(candidate);
+    assertContained(resources, resolved, "Signed browser service");
+    return resolved;
+  }
+  throw new Error("Browser service is missing from the signed Chrome and browser plugins");
+}
+
 export function validateIdentity(snapshot, policy) {
   const expected = policy.identity;
   for (const [field, expectedValue] of [
@@ -321,7 +345,6 @@ export async function inspectRuntime({
   const trust = policy ?? await loadPolicy();
   const pluginPath = join(appPath, "Contents/Resources/plugins/openai-bundled/plugins/chrome");
   const clientPath = join(pluginPath, "scripts/browser-client.mjs");
-  const servicePath = join(pluginPath, "scripts/browser-service.mjs");
   const bundledNativeHostPath = join(
     pluginPath,
     "extension-host/macos",
@@ -329,6 +352,7 @@ export async function inspectRuntime({
     "ChatGPT for Chrome",
   );
   assertStrictSignature(appPath, "ChatGPT.app");
+  const browserServicePath = await resolveSignedBrowserServicePath(appPath);
   const extensionMetadata = await loadSignedExtensionMetadata(pluginPath);
   const manifest = await readJson(manifestPath);
   const nativeHostName = extensionMetadata.extensionHostName;
@@ -361,7 +385,8 @@ export async function inspectRuntime({
     extensionId,
     extensionIds: extensionMetadata.extensionIds,
     browserClientSha256: await sha256(clientPath),
-    browserServiceSha256: await sha256(servicePath),
+    browserServicePath,
+    browserServiceSha256: await sha256(browserServicePath),
     nativeHostSha256: await sha256(nativeHostPath),
     bundledNativeHostSha256: await sha256(bundledNativeHostPath),
   };

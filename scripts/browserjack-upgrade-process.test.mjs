@@ -39,7 +39,6 @@ async function makeFixture(t) {
   const fakeCli = join(root, "fake-browserjack.mjs");
   const sessionLog = join(root, "sessions.jsonl");
   const doctorMarker = join(root, "doctor-started");
-  const approvalLog = join(root, "approvals.log");
   const initial = snapshot("1000", "a".repeat(64));
 
   await writeFile(statePath, JSON.stringify({
@@ -51,8 +50,8 @@ async function makeFixture(t) {
   }));
 
   await writeFile(fingerprintModule, `
-import { appendFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
+export { signedBrowserServicePaths } from ${JSON.stringify(pathToFileURL(join(repoRoot, "browserjack-fingerprint.mjs")).href)};
 
 async function state() {
   return JSON.parse(await readFile(process.env.BROWSERJACK_TEST_STATE, "utf8"));
@@ -69,18 +68,15 @@ export async function inspectRuntime() {
   return { ...current.snapshot, approved: current.mode !== "rejected-fingerprint" && current.snapshot.approved !== false };
 }
 
-export async function resolveRuntime({ allowUnapproved = false } = {}) {
+export async function resolveRuntime() {
   const current = await state();
   rejectMode(current.mode);
-  if (current.mode === "rejected-fingerprint" && !allowUnapproved) {
+  if (current.mode === "rejected-fingerprint") {
     throw new Error("Unapproved browser runtime fingerprint: " + current.snapshot.fingerprint);
   }
   return { ...current.runtime };
 }
 
-export async function writeApproval(_path, _snapshot) {
-  await appendFile(process.env.BROWSERJACK_TEST_APPROVAL_LOG, "approved\\n");
-}
 `);
 
   await writeFile(runtimeModule, `
@@ -162,7 +158,6 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     fakeCli,
     sessionLog,
     doctorMarker,
-    approvalLog,
     children,
   };
 }
@@ -188,7 +183,6 @@ function launch(info) {
       BROWSERJACK_TEST_STATE: info.statePath,
       BROWSERJACK_TEST_SESSION_LOG: info.sessionLog,
       BROWSERJACK_TEST_DOCTOR_MARKER: info.doctorMarker,
-      BROWSERJACK_TEST_APPROVAL_LOG: info.approvalLog,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -337,7 +331,7 @@ test("missing hosts, mismatches, and rejected fingerprints stay fail-closed", as
     await writeState(info, {
       mode,
       doctorDelayMs: 0,
-      doctorFailure: mode === "rejected-fingerprint",
+      doctorFailure: false,
       snapshot: rejected,
       runtime: { ...rejected, codexHome: info.root },
     });
@@ -347,6 +341,7 @@ test("missing hosts, mismatches, and rejected fingerprints stay fail-closed", as
     const response = await waitForResponse(run, id);
     assert.equal(response.error?.code, -32001);
     assert.equal((await readJsonLines(info.sessionLog)).some((entry) => entry.kind === "request" && entry.id === id), false);
+    await assert.rejects(readFile(info.doctorMarker), { code: "ENOENT" });
     assert.equal(run.child.exitCode, null);
     await stopProcess(run.child);
   }

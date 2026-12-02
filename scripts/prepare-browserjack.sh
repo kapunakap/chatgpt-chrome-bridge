@@ -10,7 +10,6 @@ ADAPTER_ID="$(node "$FINGERPRINT_HELPER" config adapterId)"
 APP="${CHATGPT_APP_PATH:-/Applications/ChatGPT.app}"
 PLUGIN="$APP/Contents/Resources/plugins/openai-bundled/plugins/chrome"
 CLIENT="$PLUGIN/scripts/browser-client.mjs"
-SERVICE="$PLUGIN/scripts/browser-service.mjs"
 MANIFEST="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.openai.codexextension.json"
 TARGET="${BROWSERJACK_PATCHED_ROOT:-${CODEX_HOME:-$HOME/.codex}/chatgpt-browser-bridge/browserjack/$ADAPTER_ID}"
 
@@ -26,22 +25,12 @@ for cmd in git node npm python3; do
 done
 [[ -d "$APP" ]] || fail "OpenAI desktop app is missing: $APP"
 [[ -f "$CLIENT" ]] || fail "OpenAI browser client is missing: $CLIENT"
-[[ -f "$SERVICE" ]] || fail "OpenAI browser service is missing: $SERVICE"
 [[ -f "$MANIFEST" ]] || fail "Chrome native-host manifest is missing: $MANIFEST. Set up the official ChatGPT/Codex Chrome integration first."
 
 app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")"
-if [[ "${BROWSERJACK_ALLOW_UNAPPROVED_CANDIDATE:-0}" == "1" ]]; then
-  node "$FINGERPRINT_HELPER" inspect --app "$APP" --manifest "$MANIFEST" >/dev/null
-else
-  node "$FINGERPRINT_HELPER" assert --app "$APP" --manifest "$MANIFEST" >/dev/null
-fi
-
-if [[ "${BROWSERJACK_ALLOW_UNAPPROVED_CANDIDATE:-0}" == "1" ]]; then
-  printf 'Verified OpenAI desktop build %s (%s) as a signed runtime candidate; live approval is still required.\n' "$app_version" "$app_build"
-else
-  printf 'Verified OpenAI desktop build %s (%s) against an approved browser-runtime fingerprint.\n' "$app_version" "$app_build"
-fi
+node "$FINGERPRINT_HELPER" assert --app "$APP" --manifest "$MANIFEST" >/dev/null
+printf 'Verified OpenAI desktop build %s (%s) against an approved browser-runtime fingerprint.\n' "$app_version" "$app_build"
 
 mkdir -p "$(dirname "$TARGET")"
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/chatgpt-browser-bridge-browserjack.XXXXXX")"

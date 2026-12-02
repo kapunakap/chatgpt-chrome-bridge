@@ -222,7 +222,6 @@ async function resolveV2({ registryPath, snapshot, manifest, appPluginPath, appC
   }
 
   const signedAppClientPath = await existingRealpath(join(appPluginPath, "scripts/browser-client.mjs"), "signed app browser client");
-  const signedAppServicePath = await existingRealpath(join(appPluginPath, "scripts/browser-service.mjs"), "signed app browser service");
   const signedAppHostPath = await existingRealpath(
     join(appPluginPath, "extension-host/macos", process.arch, "ChatGPT for Chrome"),
     "signed app native host",
@@ -235,7 +234,7 @@ async function resolveV2({ registryPath, snapshot, manifest, appPluginPath, appC
     sha256(browserServicePath),
     sha256(extensionHostPath),
     sha256(signedAppClientPath),
-    sha256(signedAppServicePath),
+    sha256(snapshot.browserServicePath),
     sha256(signedAppHostPath),
     sha256(registryCodexPath),
     sha256(appCodexPath),
@@ -300,11 +299,10 @@ export async function resolveRuntime({
   registryPath = process.env.BROWSERJACK_RUNTIME_REGISTRY ?? defaultRegistry,
   nodeReplConfig = process.env.BROWSERJACK_NODE_REPL_CONFIG ?? defaultNodeReplConfig,
   approvalsFile = process.env.BROWSERJACK_APPROVAL_FILE,
-  allowUnapproved = process.env.BROWSERJACK_ALLOW_UNAPPROVED_CANDIDATE === "1",
 } = {}) {
   const snapshot = await inspectRuntime({ appPath, manifestPath, approvalsFile });
-  if (!snapshot.approved && !allowUnapproved) {
-    throw new Error(`Unapproved browser runtime fingerprint: ${snapshot.fingerprint}`);
+  if (!snapshot.approved) {
+    throw new Error(`Unapproved browser runtime fingerprint: ${snapshot.fingerprint}. Run bash scripts/review-browserjack-update.sh.`);
   }
 
   const appPluginPath = await existingRealpath(
@@ -348,13 +346,13 @@ export async function resolveRuntime({
     nodeModuleDirs: [await existingRealpath(join(appResourcesRoot, "cua_node/lib/node_modules"), "ChatGPT node modules")],
     browserClientPath: await existingRealpath(join(appPluginPath, "scripts/browser-client.mjs"), "ChatGPT browser client"),
     browserClientSha256: snapshot.browserClientSha256,
-    browserServicePath: await existingRealpath(join(appPluginPath, "scripts/browser-service.mjs"), "ChatGPT browser service"),
+    browserServicePath: snapshot.browserServicePath,
     browserServiceSha256: snapshot.browserServiceSha256,
     extensionHostPath: await existingRealpath(manifest.path, "Chrome native host"),
     nativeHostName: snapshot.nativeHostName,
     extensionIds: snapshot.extensionIds,
     extensionId: snapshot.extensionId,
-    pluginRoots: [appPluginPath],
+    pluginRoots: [...new Set([appPluginPath, resolve(dirname(snapshot.browserServicePath), "..")])],
   };
   contained(appResourcesRoot, appPluginPath, "ChatGPT Chrome plugin");
   if (!v2) {

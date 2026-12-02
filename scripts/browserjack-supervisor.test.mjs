@@ -78,11 +78,13 @@ test("runtime change stamp notices critical runtime file changes", async (t) => 
   t.after(() => rm(root, { recursive: true, force: true }));
   const appPath = join(root, "ChatGPT.app");
   const pluginPath = join(appPath, "Contents/Resources/plugins/openai-bundled/plugins/chrome");
+  const sharedScripts = join(pluginPath, "../browser/scripts");
   const bundledHostDir = join(pluginPath, "extension-host/macos", process.arch);
   await mkdir(join(appPath, "Contents/MacOS"), { recursive: true });
   await mkdir(join(appPath, "Contents/_CodeSignature"), { recursive: true });
   await mkdir(join(pluginPath, ".codex-plugin"), { recursive: true });
   await mkdir(join(pluginPath, "scripts"), { recursive: true });
+  await mkdir(sharedScripts, { recursive: true });
   await mkdir(bundledHostDir, { recursive: true });
 
   const files = [
@@ -109,6 +111,8 @@ test("runtime change stamp notices critical runtime file changes", async (t) => 
   await writeFile(join(pluginPath, "scripts/browser-client.mjs"), "client-changed-content");
   const after = await runtimeChangeStamp({ appPath, manifestPath });
   assert.notEqual(after, before);
+  await writeFile(join(sharedScripts, "browser-service.mjs"), "shared service");
+  assert.notEqual(await runtimeChangeStamp({ appPath, manifestPath }), after);
 });
 
 test("compatible generation change requests an outer restart without replacement or replay", async () => {
