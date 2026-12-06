@@ -109,6 +109,18 @@ test("fixed readiness pins one observed Chrome and exposes only booleans, reusin
   assert.ok(!JSON.stringify(output).includes("private.example"));
 });
 
+test("readiness allows one cold Chrome discovery retry", async () => {
+  let attempts=0, waits=0;
+  const fixtures = { user: { openTabs: async () => [] }, tabs: { list: async () => [] } };
+  const context=createContext({
+    agent:{browsers:{list:async()=>++attempts===1?[]:[{id:"chrome",family:"chrome"}],get:async()=>fixtures}},
+    setTimeout:callback=>{waits++;callback();},nodeRepl:{write(){ }},
+  });
+  await new Script(`(async () => { ${fixedDevKitReadinessRequest(1).params.arguments.code} })()`).runInContext(context);
+  assert.equal(attempts,2);
+  assert.equal(waits,1);
+});
+
 test("ambiguous Chrome selection fails before binding any browser", async () => {
   let selected = false;
   const context = createContext({ agent: { browsers: {

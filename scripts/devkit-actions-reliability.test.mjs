@@ -125,7 +125,7 @@ function browserFixture({ snapshot = "- heading: Example Domain", candidates } =
   };
   const browser = {
     user: { openTabs: async () => [selected, { id: "ungranted", url: "https://private.example/", title: "Private" }], claimTab: async value => { calls.claims.push(value); return tab; } },
-    tabs: { new: async () => tab, get: async () => tab, list: async () => [selected, ...(calls.marked ? [{ id: tab.id, url: "https://example.com/", title: "Example Domain" }] : [])] },
+    tabs: { new: async () => tab, get: async () => tab, list: async () => calls.marked ? [{ id: tab.id, url: "https://example.com/", title: "Example Domain" }] : [] },
   };
   const context = vm.createContext({
     URL, Map, Date, agent: { browsers: {
@@ -157,6 +157,17 @@ test("fixed actions pin one browser, list granted user tabs and claim the exact 
   const controlledRead = await fixture.run({ op: "read", tabId: "existing-controlled", origin: "https://example.com" });
   assert.equal(controlledRead.tabId, "existing-controlled");
   assert.equal(fixture.calls.claims.length, 1);
+});
+
+test("reading an existing controlled tab skips a duplicate user-tab claim", async () => {
+  const fixture = browserFixture();
+  fixture.browser.tabs.list = async () => [fixture.selected];
+  const result = await fixture.run({ op: "read", tabId: "user-tab", origin: "https://example.com" });
+  assert.equal(result.text, "- heading: Example Domain");
+  assert.deepEqual(fixture.calls.claims, []);
+  fixture.browser.tabs.list = async () => [{ ...fixture.selected, url: "https://private.example/" }];
+  await assert.rejects(fixture.run({ op: "read", tabId: "user-tab", origin: "https://example.com" }), /TAB_ORIGIN_DENIED/);
+  assert.deepEqual(fixture.calls.claims, []);
 });
 
 test("fixed actions reject ambiguous browsers and non-DOM policy result text", async () => {

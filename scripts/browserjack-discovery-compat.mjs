@@ -21,7 +21,7 @@ import { Transform } from "node:stream";
 import { createDevKitActionServer } from "./devkit-actions.mjs";
 import { consumeInternalResponse, invokeInternalRequest } from "./browserjack-internal-rpc.mjs";
 import {
-  claimBridgeSession, fixedDevKitReadinessRequest, initializeDevKitSession,
+  claimBridgeSession, devkitReadinessResult, fixedDevKitReadinessRequest, initializeDevKitSession,
   rejectHostedRequest, rejectUnsupportedChildRequest, sessionOwnerMode,
 } from "./devkit-session-owner.mjs";
 
@@ -299,7 +299,8 @@ function fixedProbeRequest(id) {
   };
 }
 
-async function createHealthServer({ child, pending, reservedIds, probeRequest = fixedProbeRequest }) {
+async function createHealthServer({ child, pending, reservedIds, mode }) {
+  const probeRequest = mode === "devkit" ? fixedDevKitReadinessRequest : fixedProbeRequest;
   await prepareSocketPath(healthSocketPath);
   const clients = new Set();
   const server = createServer({ allowHalfOpen: true }, (socket) => {
@@ -343,7 +344,10 @@ async function createHealthServer({ child, pending, reservedIds, probeRequest = 
             rejectProbe(error);
           });
         });
-        socket.end(`${JSON.stringify(readinessFromToolResponse(response))}\n`);
+        const result = mode === "devkit"
+          ? { ok: true, ...devkitReadinessResult(response) }
+          : readinessFromToolResponse(response);
+        socket.end(`${JSON.stringify(result)}\n`);
       } catch (error) {
         socket.end(`${JSON.stringify(healthFailure(error))}\n`);
       }
@@ -431,7 +435,10 @@ async function runProxySession(args, mode) {
     }
     stream.push(Buffer.concat([record, delimiter]));
   });
-  process.stdin.pipe(input).pipe(child.stdin);
+  process.stdin.pipe(input);
+  // The DevKit owner manages its own stdio session. The outer tunnel pipe
+  // carries refusals only and does not control the native child's input.
+  if (mode === "hosted") input.pipe(child.stdin);
 
   const output = new LineTransform((record, delimiter, stream) => {
     const message = parseRecord(record);
@@ -463,9 +470,7 @@ async function runProxySession(args, mode) {
 
   let health;
   try {
-    health = await createHealthServer({ child, pending, reservedIds,
-      ...(mode === "devkit" ? { probeRequest: fixedDevKitReadinessRequest } : {}),
-    });
+    health = await createHealthServer({ child, pending, reservedIds, mode });
   } catch (error) {
     child.kill("SIGTERM");
     await childDone;

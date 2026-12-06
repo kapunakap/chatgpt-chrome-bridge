@@ -335,7 +335,7 @@ browser control surface, threat model and signed runtime compatibility before pu
 DevKit distribution. The public DevKit Code app and normal bridge remain independent
 and unchanged. See the DevKit repository issue #23.
 
-### Experimental DevKit-owned session (not live-verified)
+### Experimental DevKit-owned session
 
 An explicit service mode lets DevKit own the existing tunnel-launched BrowserJack
 child. It sends ordinary MCP `initialize`, `notifications/initialized` and
@@ -361,6 +361,8 @@ bash scripts/service.sh install
 ```
 
 The existing installer stops the prior service before starting its replacement.
+DevKit mode waits for the tunnel-launched child to prove it owns the native
+Chrome session and that the private action socket accepts connections.
 Do not launch a second daemon. Switching back uses the same command with
 `BROWSERJACK_DEVKIT_SESSION_OWNER=hosted`. The installed plist remembers the mode.
 No session IDs, authentication metadata or credentials are copied from ChatGPT.
@@ -371,9 +373,12 @@ Mac startup, native authorization, a real page action, or ChatGPT integration.
 Synthetic wrapper fixtures cover handshake order, socket readiness gating,
 hosted input rejection, private output isolation and shutdown with an unfinished
 health connection. Their fake MCP child performs no real browser operation.
-The live doctor, direct smoke, status checks and real DevKit ChatGPT cases remain
-required before treating this mode as working or publishing it. A denied native
-or host action remains a denial; this mode must not be used to retry around it.
+In a live macOS check on Node 24, the managed tunnel and its DevKit-owned child
+started cold, passed strict service readiness, and read a public test tab opened
+through regular Chrome. The local DevKit agent denied the next read after the
+origin grant was revoked. The reviewer’s graphical session and ChatGPT cases
+are required before public release. A denied native or host action remains a
+denial.
 
 Run the existing native checks from a normal Mac Terminal with `node scripts/devkit-native-check.mjs`. It runs doctor and smoke from this candidate checkout, then checks the installed service using this checkout by default. When the service was installed from a different checkout, select that known checkout explicitly:
 

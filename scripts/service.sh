@@ -24,11 +24,11 @@ TUNNEL_CLIENT_SHIM="$REPO_ROOT/scripts/tunnel-client-current.sh"
 BROWSERJACK_SHIM="${BROWSERJACK_COMMAND:-$REPO_ROOT/scripts/browserjack-discovery-compat.mjs}"
 HEALTH_PROBE="$REPO_ROOT/scripts/browserjack-health.mjs"
 HEALTH_SERVICE="$REPO_ROOT/scripts/health-service.sh"
-# A fresh hosted stdio session buffers non-initialize MCP messages until the
-# hosted client initializes it, so startup gates only the launchd-owned main
-# process. BrowserJack readiness remains a status/watcher concern.
+# Hosted startup waits for launchd while the hosted client initializes MCP.
+# DevKit startup also verifies its native owner and action socket.
 STARTUP_STABILITY_CHECKS=3
 STARTUP_MAX_CHECKS=10
+DEVKIT_STARTUP_MAX_CHECKS=25
 STARTUP_STABILITY_INTERVAL_SECONDS=1
 
 fail() {
@@ -149,15 +149,15 @@ wait_for_runtime_stop() {
 }
 
 print_startup_status() {
-  local owner_mode=''
-  owner_mode="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:BROWSERJACK_DEVKIT_SESSION_OWNER' "$PLIST_PATH" 2>/dev/null || true)"
+  local owner_mode="$1"
   printf 'launch_agent_loaded=true\n'
   printf 'launch_agent_pid_alive=true\n'
   printf 'launch_agent_owns_process=true\n'
   printf 'runtime_process_owner=launchd\n'
   printf 'process_running=true\n'
   if [[ "$owner_mode" == devkit ]]; then
-    printf 'browser_readiness=pending-devkit-initialize\n'
+    printf 'browser_readiness=devkit-ready\n'
+    printf 'browser_ready=true\n'
     printf 'tunnel_readiness=pending-managed-tunnel-check\n'
   else
     printf 'browser_readiness=pending-hosted-initialize\n'
@@ -167,37 +167,42 @@ print_startup_status() {
 }
 
 wait_for_launchd_startup() {
-  local consecutive_checks=0
+  local consecutive_checks=0 owner_mode='' max_checks="$STARTUP_MAX_CHECKS"
   local last_check='LaunchAgent has not been checked yet.'
+  owner_mode="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:BROWSERJACK_DEVKIT_SESSION_OWNER' "$PLIST_PATH" 2>/dev/null || true)"
+  if [[ "$owner_mode" == devkit ]]; then max_checks="$DEVKIT_STARTUP_MAX_CHECKS"; fi
 
   printf 'Starting Local Chrome service; waiting for the launchd-owned main service to stabilize (%s consecutive checks, max %s checks)...\n' \
-    "$STARTUP_STABILITY_CHECKS" "$STARTUP_MAX_CHECKS"
-  for ((attempt = 1; attempt <= STARTUP_MAX_CHECKS; attempt++)); do
+    "$STARTUP_STABILITY_CHECKS" "$max_checks"
+  for ((attempt = 1; attempt <= max_checks; attempt++)); do
     if ! service_loaded; then
       last_check='LaunchAgent is not loaded.'
       consecutive_checks=0
     elif ! launchd_process_alive; then
       last_check='LaunchAgent is loaded but its process is not running.'
       consecutive_checks=0
+    elif [[ "$owner_mode" == devkit ]] && ! "$NODE_BIN" "$HEALTH_PROBE" probe-devkit --timeout-ms 1500 >/dev/null 2>&1; then
+      last_check='DevKit Chrome ownership and its private sockets are not ready.'
+      consecutive_checks=0
     else
       consecutive_checks=$((consecutive_checks + 1))
       last_check='LaunchAgent is loaded with an alive running PID.'
       printf '%s Stability check %d/%s passed (%d/%s consecutive).\n' \
-        "$last_check" "$attempt" "$STARTUP_MAX_CHECKS" "$consecutive_checks" "$STARTUP_STABILITY_CHECKS"
+        "$last_check" "$attempt" "$max_checks" "$consecutive_checks" "$STARTUP_STABILITY_CHECKS"
       if (( consecutive_checks >= STARTUP_STABILITY_CHECKS )); then
-        print_startup_status
+        print_startup_status "$owner_mode"
         return 0
       fi
     fi
     if (( consecutive_checks == 0 )); then
       printf 'Stability check %d/%s failed; consecutive counter reset: %s\n' \
-        "$attempt" "$STARTUP_MAX_CHECKS" "$last_check"
+        "$attempt" "$max_checks" "$last_check"
     fi
-    if (( attempt < STARTUP_MAX_CHECKS )); then
+    if (( attempt < max_checks )); then
       sleep "$STARTUP_STABILITY_INTERVAL_SECONDS"
     fi
   done
-  fail "LaunchAgent startup did not stabilize after $STARTUP_MAX_CHECKS checks: $last_check"
+  fail "LaunchAgent startup did not stabilize after $max_checks checks: $last_check"
 }
 
 stop_runtime_if_running() {

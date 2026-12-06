@@ -107,23 +107,22 @@ await (async () => {
     const owned = binding.ownedTabs.get(request.tabId);
     let tab = owned;
     if (!tab) {
-      const tabs = await chrome.user.openTabs();
-      const selected = tabs.find(item => String(item.id) === request.tabId && origin(item.url) === request.origin);
+      const [controlled, userTabs] = await Promise.all([chrome.tabs.list(), chrome.user.openTabs()]);
+      const matches = item => String(item.id) === request.tabId;
+      const current = controlled.find(matches);
       requireTime();
-      if (selected) {
-        // Claim only the exact freshly observed user tab on the granted origin.
-        tab = await chrome.user.claimTab(selected);
-      } else {
-        const controlled = await chrome.tabs.list();
-        if (!controlled.some(item => String(item.id) === request.tabId && origin(item.url) === request.origin)) throw Error("TAB_ORIGIN_DENIED");
-        requireTime();
+      if (current) {
+        if (origin(current.url) !== request.origin) throw Error("TAB_ORIGIN_DENIED");
         tab = await chrome.tabs.get(request.tabId);
+      } else {
+        const selected = userTabs.find(matches);
+        if (!selected || origin(selected.url) !== request.origin) throw Error("TAB_ORIGIN_DENIED");
+        tab = await chrome.user.claimTab(selected);
       }
     }
     if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_DENIED");
-    const title = await tab.title();
     requireTime();
-    const snapshot = await tab.playwright.domSnapshot();
+    const [title, snapshot] = await Promise.all([tab.title(), tab.playwright.domSnapshot()]);
     if (typeof snapshot !== "string" || /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(snapshot.trimStart())) {
       throw Error("INVALID_BROWSER_SNAPSHOT");
     }

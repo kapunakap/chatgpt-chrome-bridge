@@ -52,7 +52,12 @@ await (async () => {
   }
   let binding = globalThis.__devkitChromeBinding;
   if (!binding || binding.runtime !== runtime) {
-    const candidates = (await runtime.browsers.list()).filter(item => item.family === "chrome");
+    let candidates = (await runtime.browsers.list()).filter(item => item.family === "chrome");
+    if (candidates.length === 0) {
+      // The signed Chrome extension can finish connecting after the MCP handshake.
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      candidates = (await runtime.browsers.list()).filter(item => item.family === "chrome");
+    }
     if (candidates.length !== 1 || typeof candidates[0].id !== "string" || !candidates[0].id) throw Error("BROWSER_SELECTION_REQUIRED");
     const browser = await runtime.browsers.get(candidates[0].id);
     if (bootstrappedRuntime) await browser.nameSession("DevKit Chrome");
