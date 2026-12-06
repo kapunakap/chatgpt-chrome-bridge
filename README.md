@@ -21,11 +21,11 @@ ChatGPT
 
 ## Compatibility
 
-The bridge is deliberately fail-closed to an exact browser-runtime fingerprint rather than a marketing app version. The signed plugin metadata is feature-detected from either `extension-ids.json` or the legacy `extension-id.json`; the Chrome store ID is selected from the signed Chrome entry, never from the first native-host origin.
+The bridge is deliberately fail-closed to an exact browser-runtime fingerprint rather than a marketing app version. The signed plugin metadata is feature-detected from either `extension-ids.json` or the legacy `extension-id.json`; the Chrome store ID is selected from the signed Chrome entry, never from the first native-host origin. The browser service can live under the signed `chrome` or `browser` plugin in the current app.
 
 The desktop's v2 runtime catalogue can contain only historical app registrations after an update. The bridge never uses those older executable paths. It resolves the current signed app directly in that case, with the same signature, fingerprint, native-host byte-identity, extension-origin, and containment checks. A registration for the current app remains authoritative: invalid identities, protocols, or duplicate current entries still fail closed. The bridge does not rewrite OpenAI's registries or Chrome's registration.
 
-When signed browser content is unchanged, a new app version/build is tested once by the local BrowserJack runtime and cached as an exact per-build result. A changed browser fingerprint is admitted only through a real live self-test; the exact fingerprint is written to the private local approval file only after that test succeeds. Identity, signature, byte-identity, and containment mismatches always fail closed.
+When the browser fingerprint is already approved, a new app version/build is tested once by the local BrowserJack runtime and cached as an exact per-build result. A new fingerprint requires explicit review, including a live doctor check and a Chrome smoke test. Identity, signature, byte-identity, and containment mismatches always fail closed.
 
 The Local Chrome supervisor watches the signed app generation. After a compatible update, it revalidates the new generation and exits instead of swapping BrowserJack under the existing process-affine stdio connection. `tunnel-client` then shuts down, and the launchd `KeepAlive` service starts a fresh tunnel-client process, supervisor, BrowserJack child, and MCP session. An unapproved or incompatible generation remains fail-closed in the existing supervisor with explicit unavailable errors, without repeatedly exiting into a launchd restart loop.
 
@@ -90,13 +90,13 @@ It does not modify `ChatGPT.app`, Chrome, the OpenAI Chrome extension, or your b
 
 ### Review a real browser-runtime change
 
-If you want an explicit review of a desktop update that changes an approved browser component hash, run:
+Run the review when a desktop update changes the browser-runtime fingerprint.
 
 ```bash
 bash scripts/review-browserjack-update.sh
 ```
 
-The command verifies the fixed identities, shows only non-secret hashes, stages the candidate for the live doctor and direct Chrome smoke test, and writes the exact approved fingerprint to a private mode-`600` file only after both checks pass. Normal service startup also performs the signed candidate live self-test without a repository hash change. A failed review restores the earlier local compatibility state and leaves Local Chrome stopped.
+The command verifies the fixed identities, shows only non-secret hashes, stages the candidate for the live doctor and direct Chrome smoke test, and writes the exact approved fingerprint to a private mode-`600` file only after both checks pass. If bootstrap reports an unapproved fingerprint, complete this review and rerun bootstrap. After the review restarts the service, make a Local Chrome call in ChatGPT before checking `bash scripts/status.sh`. A failed review restores the earlier local compatibility state and leaves Local Chrome stopped.
 
 Local approvals are stored outside the repository at `~/.config/chatgpt-browser-bridge/browser-runtime-approvals.json`. App version/build changes with an already approved fingerprint need no command or repository edit; BrowserJack self-tests each new build once.
 The prepared adapter and bridge-owned BrowserJack verified-build cache live under `${CODEX_HOME:-$HOME/.codex}/chatgpt-browser-bridge/browserjack` because the OpenAI Browser sandbox allows writes under `CODEX_HOME`. Launchd logs and unrelated outer state remain unchanged.

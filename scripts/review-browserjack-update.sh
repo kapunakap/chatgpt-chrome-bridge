@@ -138,7 +138,6 @@ main() {
     --expected "$fingerprint" >/dev/null
   if [[ "$was_running" == true ]]; then
     bash "$SERVICE_SH" start
-    bash "$REPO_ROOT/scripts/status.sh"
   fi
 
   succeeded=true
