@@ -11,7 +11,7 @@ run_check() {
     doctor) bash "$REPO_ROOT/scripts/browserjack-current.sh" doctor --live --json ;;
     smoke) node "$REPO_ROOT/scripts/browserjack-mcp-smoke.mjs" ;;
     status) bash "$REPO_ROOT/scripts/status.sh" ;;
-    *) printf 'Usage: bash scripts/service-check.sh <doctor|smoke|status>\n' >&2; return 2 ;;
+    *) printf 'Usage: bash scripts/service-check.sh <doctor|smoke|status> [--approval-file PRIVATE_FILE]\n' >&2; return 2 ;;
   esac
 }
 
@@ -26,6 +26,13 @@ fi
 
 action="${1:-}"
 case "$action" in doctor|smoke|status) ;; *) run_check "$action"; exit 2 ;; esac
+staged_approval=''
+if [[ "$#" -eq 3 && "$2" == --approval-file && "$action" != status ]]; then
+  staged_approval="$3"
+  [[ "$staged_approval" == /* ]] || { printf 'service_check_failure_code=invalid_staged_approval\n' >&2; exit 2; }
+elif [[ "$#" -ne 1 ]]; then
+  run_check ''
+fi
 [[ "$(uname -s)" == Darwin ]] || { printf 'This check requires macOS.\n' >&2; exit 1; }
 label="${LOCAL_CHROME_LAUNCH_AGENT_LABEL:-com.kapunakap.chatgpt-chrome-bridge.local-chrome}"
 service_plist="${LOCAL_CHROME_LAUNCH_AGENT_PLIST:-$HOME/Library/LaunchAgents/$label.plist}"
@@ -40,15 +47,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$service_plist" "$check_root" "$check_label" "$REPO_ROOT" "$action" <<'PY'
-import pathlib, plistlib, sys
-source, root, label, repo, action = sys.argv[1:]
+python3 - "$service_plist" "$check_root" "$check_label" "$REPO_ROOT" "$action" "$staged_approval" <<'PY'
+import os, pathlib, plistlib, stat, sys
+source, root, label, repo, action, staged = sys.argv[1:]
 with open(source, 'rb') as f:
     service = plistlib.load(f)
+environment = dict(service.get('EnvironmentVariables', {}))
+if staged:
+    path = pathlib.Path(staged)
+    try:
+        file_info, parent_info = path.lstat(), path.parent.lstat()
+        private = lambda info: info.st_uid == os.getuid() and not info.st_mode & 0o077
+        if not (stat.S_ISREG(file_info.st_mode) and stat.S_ISDIR(parent_info.st_mode)
+                and private(file_info) and private(parent_info)):
+            raise ValueError('Invalid staged approval')
+    except (OSError, ValueError):
+        raise SystemExit('service_check_failure_code=invalid_staged_approval')
+    environment['BROWSERJACK_APPROVAL_FILE'] = staged
 job = {
     'Label': label,
     'ProgramArguments': ['/bin/bash', repo + '/scripts/service-check.sh', '--worker', action, root],
-    'EnvironmentVariables': service.get('EnvironmentVariables', {}),
+    'EnvironmentVariables': environment,
     'WorkingDirectory': repo, 'RunAtLoad': True, 'KeepAlive': False, 'Umask': 0o077,
     'StandardOutPath': root + '/worker.stdout', 'StandardErrorPath': root + '/worker.stderr',
 }

@@ -196,6 +196,8 @@ bash scripts/service-check.sh status
 
 These run the same checks as temporary, one-shot launchd jobs with the existing service's environment. Codex shells can inherit chat-scoped browser-access settings; passing those into a standalone diagnostic produces a misleading `native pipe closed before response` (`untrusted-process-ancestry`) error. The service check does not copy or replay those settings, disable peer authorization, or change the main service configuration. It prints only check/readiness fields and removes its private temporary output and job afterward. `status` still requires an initialized hosted ChatGPT session for full readiness.
 
+For interactive fingerprint review from a chat-scoped terminal, use `bash scripts/review-browserjack-update.sh --launchd /absolute/installed/checkout`. The command checks the installed LaunchAgent's launcher path before pausing it. Only the doctor and smoke jobs receive the temporary fingerprint approval. Both checks must pass before the fingerprint is saved.
+
 This also fails closed unless tunnel-client is exactly `0.0.14` and reports the initialized-notification compatibility mode enabled.
 
 Run the direct MCP/Chrome smoke test:

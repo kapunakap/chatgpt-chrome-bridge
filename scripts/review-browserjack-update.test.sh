@@ -29,4 +29,28 @@ printf 'temporary\n' >"$absent"
 restore_file "$absent" "$absent_backup"
 [[ ! -e "$absent" ]]
 
+SERVICE_CHECK="$TEST_ROOT/check.sh"
+export expected_stage="$TEST_ROOT/staged.json"
+cat > "$SERVICE_CHECK" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[[ "$2" == --approval-file && "$3" == "$expected_stage" ]]
+if [[ "$1" == doctor ]]; then
+  printf 'doctor_ready=%s\n' "${test_doctor_ready:-true}"
+else
+  printf 'example_title=Example Domain\n'
+fi
+SH
+check_staged_in_launchd "$expected_stage" > "$TEST_ROOT/passed"
+grep -qx 'doctor_ready=true' "$TEST_ROOT/passed"
+grep -qx 'example_title=Example Domain' "$TEST_ROOT/passed"
+if (export test_doctor_ready=false; check_staged_in_launchd "$expected_stage") > "$TEST_ROOT/rejected" 2>&1; then
+  printf 'Unready doctor passed the fingerprint review\n' >&2
+  exit 1
+fi
+if grep -q '^example_title=' "$TEST_ROOT/rejected"; then
+  printf 'The smoke test ran after an unready doctor\n' >&2
+  exit 1
+fi
+
 printf 'review_rollback_tests=pass\n'
