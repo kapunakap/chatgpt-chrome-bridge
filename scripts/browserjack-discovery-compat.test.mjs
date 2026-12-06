@@ -161,7 +161,11 @@ function startProxy(fake, extraEnv = {}) {
 async function leaveStaleSocket(path) {
   const owner = spawn(process.execPath, [
     "-e",
-    "require('node:net').createServer().listen(process.argv[1], () => process.stdout.write('ready'))",
+    `const socketPath = process.argv[1];
+    require('node:net').createServer().listen(socketPath, () => {
+      require('node:fs').chmodSync(socketPath, 0o600);
+      process.stdout.write('ready');
+    });`,
     path,
   ], { stdio: ["ignore", "pipe", "pipe"] });
   await new Promise((resolveReady, rejectReady) => {
@@ -281,12 +285,17 @@ test("serves only the fixed probe through the existing private BrowserJack sessi
   const proxy = startProxy(fake);
   t.after(() => proxy.child.kill("SIGKILL"));
 
+  let rejected;
   await waitFor(async () => {
     try {
       const value = await lstat(fake.socketPath);
-      return value.isSocket() && (value.mode & 0o777) === 0o600;
-    } catch {
-      return false;
+      if (!value.isSocket() || (value.mode & 0o777) !== 0o600) return false;
+      // A private stale socket has the right mode but cannot serve a request.
+      rejected = await requestSocket(fake.socketPath, '{"op":"probe","code":"arbitrary"}\n');
+      return true;
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ECONNREFUSED") return false;
+      throw error;
     }
   }, "health socket was not exposed");
 
@@ -295,8 +304,7 @@ test("serves only the fixed probe through the existing private BrowserJack sessi
   assert.equal(parentStat.mode & 0o777, 0o700);
   assert.equal(socketStat.mode & 0o777, 0o600);
 
-  const rejected = JSON.parse(await requestSocket(fake.socketPath, '{"op":"probe","code":"arbitrary"}\n'));
-  assert.deepEqual(rejected, { ok: false, error: "invalid request" });
+  assert.deepEqual(JSON.parse(rejected), { ok: false, error: "invalid request" });
 
   const probe = JSON.parse(await requestSocket(fake.socketPath, '{"op":"probe"}\n'));
   assert.deepEqual(probe, {

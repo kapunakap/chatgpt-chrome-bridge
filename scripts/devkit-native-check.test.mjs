@@ -170,7 +170,7 @@ test("service report strips secret keys, paths, raw errors and doctor IDs while 
   assert.match(doctor, /doctor_ready=true/u);
   assert.match(doctor, /doctor_checks_passed=1/u);
   assert.equal(doctor.includes(secret), false);
-  const status = await summarize(parent, "status", `healthy=false\napi_key=${secret}\nprivate_key=true\nsecret_number=123456\nERROR: ${secret}\n/Users/private/person/path\n`, 2);
+  const status = await summarize(parent, "status", `healthy=false\napi_key=${secret}\nprivate_key=true\nsecret_number=123456\nERROR: ${secret}\n${join(parent, "private-fixture.txt")}\n`, 2);
   assert.equal(status, "status_exit_code=2\nhealthy=false\nstatus_failure_code=check_failed\n");
   const malformed = await summarize(parent, "doctor", "[]", 0);
   assert.match(malformed, /doctor_report_unavailable=true/u);
