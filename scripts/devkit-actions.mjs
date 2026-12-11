@@ -3,13 +3,14 @@
  * Current-user-only, explicitly opt-in, narrow DevKit endpoint for the
  * existing BrowserJack stdio session. No generic JS, MCP or CDP API.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { dirname } from "node:path";
 
 const TAB_ID = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+export const INTERACTION_PROTOCOL = "2";
 // Leave time for the DevKit agent (4.5s) and cloud route (6s) to return errors.
 export const ACTION_TIMEOUT_MS = 3_500;
 const RESPONSE_LIMIT = 14_000;
@@ -47,6 +48,16 @@ export function validateDevKitAction(value) {
       && typeof value.requestId === "string" && REQUEST_ID.test(value.requestId)) {
     publicOrigin(value.url);
     return { op: "navigate", requestId: value.requestId, url: value.url };
+  }
+  if ((value.op === "click" || value.op === "fill") &&
+      keys.join(",") === (value.op === "click" ? "label,op,origin,requestId,tabId" : "label,op,origin,requestId,tabId,value") &&
+      typeof value.tabId === "string" && TAB_ID.test(value.tabId) &&
+      typeof value.requestId === "string" && REQUEST_ID.test(value.requestId) &&
+      typeof value.label === "string" && /^[^\x00-\x1f\x7f]{1,160}$/.test(value.label) && value.label.trim() === value.label) {
+    const target = { tabId: value.tabId, origin: assertOrigin(value.origin), label: value.label, requestId: value.requestId };
+    if (value.op === "click") return { op: "click", ...target };
+    if (typeof value.value === "string" && value.value.length <= 2000 &&
+        /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/.test(value.value)) return { op: "fill", ...target, value: value.value };
   }
   throw Error("INVALID_REQUEST");
 }
@@ -102,7 +113,7 @@ await (async () => {
       id: String(tab.id).slice(0, 128), origin: origin(tab.url),
       title: String(tab.title ?? "").slice(0, 200),
     })) };
-  } else if (request.op === "read") {
+  } else if (request.op === "read" || request.op === "click" || request.op === "fill") {
     requireTime();
     const owned = binding.ownedTabs.get(request.tabId);
     let tab = owned;
@@ -122,13 +133,50 @@ await (async () => {
     }
     if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_DENIED");
     requireTime();
-    const [title, snapshot] = await Promise.all([tab.title(), tab.playwright.domSnapshot()]);
-    if (typeof snapshot !== "string" || /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(snapshot.trimStart())) {
-      throw Error("INVALID_BROWSER_SNAPSHOT");
+    if (request.op === "read") {
+      const [title, snapshot] = await Promise.all([tab.title(), tab.playwright.domSnapshot()]);
+      if (typeof snapshot !== "string" || /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(snapshot.trimStart())) {
+        throw Error("INVALID_BROWSER_SNAPSHOT");
+      }
+      if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
+      result = { tabId: request.tabId, origin: request.origin,
+        title: String(title).slice(0, 200), text: String(snapshot).slice(0, 8000) };
+    } else {
+      const click = request.op === "click";
+      const selector = click
+        ? 'input[type="checkbox" i]:enabled:not([aria-disabled="true"])'
+        : ':is(input[type="text" i], input:not([type]), textarea):enabled:not([readonly], [aria-disabled="true"], [autocomplete*="password" i], [autocomplete*="one-time-code" i], [autocomplete*="cc-" i])';
+      const field = tab.playwright.getByRole(click ? "checkbox" : "textbox", { name: request.label, exact: true })
+        .and(tab.playwright.locator(selector));
+      const eligible = await field.count() === 1 && await field.isVisible() && (click || await field.evaluate(element => {
+        const identity = [element.id, element.getAttribute("name"), element.getAttribute("aria-label"),
+          element.getAttribute("placeholder"), element.getAttribute("autocomplete"),
+          ...Array.from(element.labels ?? [], label => label.textContent)].filter(Boolean).join(" ").toLowerCase();
+        return !/password|passwd|passcode|credential|secret|api.?key|one.?time.?code|credit.?card|security.?code|(?:^|[^a-z])(?:otp|pin|cvv|cvc|cc-[a-z]+)(?:$|[^a-z])/.test(identity);
+      }));
+      if (!eligible) {
+        nodeRepl.write(JSON.stringify({error:"INTERACTION_TARGET_NOT_ALLOWED"}));
+        return;
+      }
+      if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
+      requireTime();
+      const timeout = Math.max(1, deadlineAt - Date.now());
+      let receipt;
+      if (click) {
+        await field.click({timeout});
+        const checked = await field.evaluate(element => element.checked);
+        if (typeof checked !== "boolean") throw Error("INTERACTION_RECEIPT_MISSING");
+        receipt = {checked};
+      } else {
+        await field.fill(request.value, {timeout});
+        if (!await field.evaluate((element, expected) => element.value === expected, request.value))
+          throw Error("INTERACTION_RECEIPT_MISSING");
+        receipt = {valueMatches:true};
+      }
+      const title = await tab.title();
+      if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
+      result = {tabId:request.tabId,origin:request.origin,title:String(title).slice(0,200),...receipt};
     }
-    if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
-    result = { tabId: request.tabId, origin: request.origin,
-      title: String(title).slice(0, 200), text: String(snapshot).slice(0, 8000) };
   } else if (request.op === "navigate") {
     requireTime();
     const tab = await chrome.tabs.new();
@@ -169,8 +217,13 @@ export function browserActionResult(message, op) {
           (Object.hasOwn(value, "error") || Object.hasOwn(value, "tabs") || Object.hasOwn(value, "tabId"))) candidates.push(value);
     } catch { /* ignore diagnostic text */ }
   }
-  if (candidates.length !== 1 || Object.hasOwn(candidates[0], "error")) throw Error("INVALID_BROWSER_RESULT");
+  if (candidates.length !== 1) throw Error("INVALID_BROWSER_RESULT");
   const data = candidates[0];
+  if (Object.hasOwn(data, "error")) {
+    if ((op === "click" || op === "fill") && Object.keys(data).length === 1 && data.error === "INTERACTION_TARGET_NOT_ALLOWED")
+      throw Error(data.error);
+    throw Error("INVALID_BROWSER_RESULT");
+  }
   if (op === "tabs_list") {
     if (!Array.isArray(data.tabs) || data.tabs.length > 20) throw Error("INVALID_BROWSER_RESULT");
     if (!data.tabs.every(tab =>
@@ -185,9 +238,14 @@ export function browserActionResult(message, op) {
   assertOrigin(data.origin);
   if (op === "read" && typeof data.text !== "string") throw Error("INVALID_BROWSER_RESULT");
   if (op === "read" && /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(data.text.trimStart())) throw Error("INVALID_BROWSER_RESULT");
+  if (op === "click" && typeof data.checked !== "boolean") throw Error("INVALID_BROWSER_RESULT");
+  if (op === "fill" && data.valueMatches !== true) throw Error("INVALID_BROWSER_RESULT");
   return { tabId: data.tabId, origin: data.origin.slice(0, 256),
     title: data.title.slice(0, 200),
-    ...(op === "read" ? { text: data.text.slice(0, 8000) } : {}) };
+    ...(op === "read" ? { text: data.text.slice(0, 8000) } : {}),
+    ...(op === "click" ? { checked: data.checked } : {}),
+    ...(op === "fill" ? { valueMatches: true } : {}),
+  };
 }
 async function safePath(path) {
   const parentPath = dirname(path);
@@ -213,9 +271,10 @@ export function createDevKitActionHandler({ invoke, actionTimeoutMs = ACTION_TIM
   const attempts = new Map(); // Includes unknown outcomes; never replay an uncertain write.
   let queue = Promise.resolve(); // BrowserJack is a single-process REPL
   return socket => {
-    let input = "";
+    const chunks = [];
+    let bytes = 0;
     const deadlineAt = Date.now() + actionTimeoutMs;
-    let closed = false, replied = false, writeStarted = false, expire;
+    let closed = false, replied = false, unknownOutcome, expire;
     const deadline = new Promise(resolve => { expire = resolve; });
     const reply = result => {
       if (closed || replied) return;
@@ -225,43 +284,49 @@ export function createDevKitActionHandler({ invoke, actionTimeoutMs = ACTION_TIM
       socket.end(Buffer.byteLength(encoded + "\n") <= RESPONSE_LIMIT ? encoded + "\n" : '{"error":"RESPONSE_TOO_LARGE"}\n');
     };
     const timer = setTimeout(() => {
-      const result = { error: writeStarted ? "NAVIGATION_OUTCOME_UNKNOWN" : "ACTION_DEADLINE_EXCEEDED" };
+      const result = { error: unknownOutcome ?? "ACTION_DEADLINE_EXCEEDED" };
       expire(result);
       reply(result);
     }, actionTimeoutMs);
     socket.once("close", () => { closed = true; clearTimeout(timer); expire({ error: "CLIENT_DISCONNECTED" }); });
     socket.on("error", () => undefined);
     socket.on("data", chunk => {
-      input += chunk.toString("utf8");
-      if (Buffer.byteLength(input) > REQUEST_LIMIT) socket.destroy();
+      bytes += chunk.length;
+      if (bytes > REQUEST_LIMIT) socket.destroy();
+      else chunks.push(chunk);
     });
     socket.once("end", () => {
       const work = queue.then(async () => {
-        let action;
+        let action, fingerprint;
         try {
           if (closed || replied || Date.now() >= deadlineAt) throw Error("ACTION_DEADLINE_EXCEEDED");
-          action = validateDevKitAction(JSON.parse(input));
-          if (action.op === "navigate") {
+          action = validateDevKitAction(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          if (action.op === "navigate" || action.op === "click" || action.op === "fill") {
+            fingerprint = createHash("sha256").update(JSON.stringify(action)).digest("hex");
             const previous = attempts.get(action.requestId);
             if (previous) {
-              if (previous.url !== action.url) throw Error("REQUEST_CONFLICT");
+              if (previous.fingerprint !== fingerprint) throw Error("REQUEST_CONFLICT");
               return previous.result;
             }
-            if (attempts.size >= 100) throw Error("NAVIGATION_SESSION_LIMIT");
+            if (attempts.size >= 100) throw Error(action.op === "navigate" ? "NAVIGATION_SESSION_LIMIT" : "INTERACTION_SESSION_LIMIT");
             // Save before dispatch: even a failed/lost response must not rerun the write.
-            attempts.set(action.requestId, { url: action.url, result: { error: "NAVIGATION_OUTCOME_UNKNOWN" } });
-            writeStarted = true;
+            unknownOutcome = action.op === "navigate" ? "NAVIGATION_OUTCOME_UNKNOWN" : "INTERACTION_OUTCOME_UNKNOWN";
+            attempts.set(action.requestId, { fingerprint, result: { error: unknownOutcome } });
           }
           const response = await invoke(fixedBrowserActionRequest(randomUUID(), action, { deadlineAt }), { deadlineAt });
           const result = browserActionResult(response, action.op);
           if (action.op === "navigate") {
             if (result.origin !== publicOrigin(action.url)) throw Error("NAVIGATION_REDIRECTED");
-            attempts.set(action.requestId, { url: action.url, result });
           }
+          if ((action.op === "click" || action.op === "fill") && (result.origin !== action.origin || result.tabId !== action.tabId))
+            throw Error("INVALID_BROWSER_RESULT");
+          if (fingerprint) attempts.set(action.requestId, { fingerprint, result });
           return result;
         } catch (error) {
-          const code = /^(INVALID_REQUEST|INVALID_URL|INVALID_ORIGIN|URL_NOT_ALLOWED|REQUEST_CONFLICT|NAVIGATION_REDIRECTED|NAVIGATION_SESSION_LIMIT|ACTION_DEADLINE_EXCEEDED)$/.test(error?.message)
-            ? error.message : writeStarted ? "NAVIGATION_OUTCOME_UNKNOWN" : "BROWSER_UNAVAILABLE";
+          const code = /^(INVALID_REQUEST|INVALID_URL|INVALID_ORIGIN|URL_NOT_ALLOWED|REQUEST_CONFLICT|NAVIGATION_REDIRECTED|NAVIGATION_SESSION_LIMIT|INTERACTION_SESSION_LIMIT|INTERACTION_TARGET_NOT_ALLOWED|ACTION_DEADLINE_EXCEEDED)$/.test(error?.message)
+            ? error.message : unknownOutcome ?? "BROWSER_UNAVAILABLE";
+          if (fingerprint && code === "INTERACTION_TARGET_NOT_ALLOWED")
+            attempts.set(action.requestId, { fingerprint, result: {error:code} });
           return { error: code };
         }
       });

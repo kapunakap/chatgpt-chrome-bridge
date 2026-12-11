@@ -291,12 +291,7 @@ The default hosted mode still needs the normal hosted MCP initialization describ
 above. The separate experimental DevKit-owned mode below initializes its own child
 session. Neither mode borrows another session's metadata.
 
-Actions use a 3.5-second total deadline, including queue time. Queued work is dropped
-when its client disconnects or the deadline passes. A navigation already sent to
-Chrome can finish after its caller times out; that result is reported as unknown,
-and the same request ID never starts navigation again. The bridge retains at most
-100 navigation request IDs per process and rejects further new IDs rather than
-evicting an uncertain write. Late internal responses stay on the private route.
+Actions use a 3.5-second total deadline, including queue time. The bridge drops queued work after a detected disconnect or expired deadline. An already dispatched browser write can finish after its caller times out. The receipt then reports an unknown outcome. The bridge retains up to 100 write request IDs per process and never repeats a cached write.
 
 Tab listing uses fresh user-tab observations and filters them locally to granted
 origins. A read claims only the exact selected, matching user tab. The browser
@@ -320,15 +315,17 @@ DevKit's own Mac agent requires a separate local flag and **per-origin grants**:
 DEVKIT_LOCAL_CHROME_ENABLED=true devkit run
 devkit chrome allow https://example.com read
 devkit chrome allow https://example.com navigate
+devkit chrome allow https://example.com interact
 devkit chrome grants
 devkit chrome revoke https://example.com
 ```
 
-Grants live only in the running DevKit Agent, expire after 15 minutes, and are cleared
-on disconnect or restart. `read` allows listing tabs on that origin and reading
-a bounded page snapshot from a selected matching tab. `navigate` opens a new tab,
-never changes an existing tab, and never automatically submits forms. URLs must
-use public HTTPS and cannot contain credentials, query parameters, or fragments.
+Grants live only in the running DevKit Agent, expire after 15 minutes, and clear
+on disconnect or restart. `read` allows listing and reading on that origin.
+`navigate` opens a new tab. `interact` allows entering ordinary text and clicking
+a native checkbox by exact visible label. Read the target tab before interacting.
+Navigation URLs use public HTTPS without credentials, query parameters or fragments.
+Writes use a fresh request ID. Inspect the current tab after an unknown outcome.
 
 **Release gate:** this is a private technical prototype requiring review of the exact
 browser control surface, threat model and signed runtime compatibility before public

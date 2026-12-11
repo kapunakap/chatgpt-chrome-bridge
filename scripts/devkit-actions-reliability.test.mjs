@@ -170,6 +170,73 @@ test("reading an existing controlled tab skips a duplicate user-tab claim", asyn
   assert.deepEqual(fixture.calls.claims, []);
 });
 
+test("fixed form interactions use exact native controls and return a bounded receipt", async () => {
+  const fixture = browserFixture();
+  const values = { value: "", checked: false, clicks: 0 };
+  const field = {
+    count: async () => 1, isVisible: async () => true, and: () => field,
+    evaluate: async (read, expected) => read({ ...values, id: "", getAttribute: () => null }, expected),
+    fill: async value => { values.value = value; },
+    click: async () => { values.checked = !values.checked; values.clicks++; },
+  };
+  Object.assign(fixture.tab.playwright, {
+    locator: selector => {
+      assert.match(selector, /input(?:\[type="(?:text|checkbox)" i\]|\:not\()/);
+      return field;
+    },
+    getByRole: (role, { name, exact }) => {
+      assert.equal(exact, true);
+      assert.equal(name, role === "textbox" ? "Text input" : "Default checkbox");
+      return field;
+    },
+  });
+  const target = {tabId:fixture.selected.id,origin:"https://example.com"};
+  const value = "Testing 日本語 🌱";
+  const fill = await fixture.run({...target,op:"fill",label:"Text input",requestId:"fill-text",value});
+  assert.equal(values.value, value);
+  assert.equal(fill.valueMatches, true);
+  assert.ok(!JSON.stringify(fill).includes(value));
+  const click = await fixture.run({...target,op:"click",label:"Default checkbox",requestId:"click-once"});
+  assert.equal(click.checked,true);
+  assert.equal(values.clicks,1);
+  await assert.rejects(fixture.run({...target,op:"fill",origin:"https://ungranted.example",label:"Text input",requestId:"wrong-origin",value:"new"}),/TAB_ORIGIN_DENIED/);
+  assert.equal(values.value,value);
+});
+
+test("fixed fill blocks missing, ambiguous and credential fields before modifying the DOM", async () => {
+  const fixture = browserFixture();
+  let count = 1, fills = 0, autocomplete = "current-password";
+  const field = {
+    count: async () => count, isVisible: async () => true, and: () => field,
+    evaluate: async read => read({getAttribute:name => name === "autocomplete" ? autocomplete : null}),
+    fill: async () => { fills++; },
+  };
+  Object.assign(fixture.tab.playwright, {locator:()=>field,getByRole:()=>field});
+  const action = {op:"fill",tabId:fixture.selected.id,origin:"https://example.com",label:"Field",requestId:"restricted",value:"sample"};
+  assert.equal((await fixture.run(action)).error,"INTERACTION_TARGET_NOT_ALLOWED");
+  autocomplete = "";
+  for (count of [0, 2]) assert.equal((await fixture.run(action)).error,"INTERACTION_TARGET_NOT_ALLOWED");
+  assert.equal(fills,0);
+});
+
+test("a repeated or conflicted interaction request cannot toggle twice", async () => {
+  let calls = 0;
+  const handler = createDevKitActionHandler({invoke:async () => {
+    calls++;
+    if (calls !== 1) throw Error("lost response");
+    return message({tabId:"t1",origin:"https://example.com",title:"Fixture",checked:true});
+  }});
+  const action = {op:"click",tabId:"t1",origin:"https://example.com",label:"Default checkbox",requestId:"click-1"};
+  assert.equal((await new Client(handler,action).response).checked,true);
+  assert.equal((await new Client(handler,action).response).checked,true);
+  assert.deepEqual(await new Client(handler,{...action,tabId:"t2"}).response,{error:"REQUEST_CONFLICT"});
+  assert.equal(calls,1);
+  const fill = {...action,op:"fill",label:"Text input",value:"sample",requestId:"fill-2"};
+  assert.deepEqual(await new Client(handler,fill).response,{error:"INTERACTION_OUTCOME_UNKNOWN"});
+  assert.deepEqual(await new Client(handler,fill).response,{error:"INTERACTION_OUTCOME_UNKNOWN"});
+  assert.equal(calls,2);
+});
+
 test("fixed actions reject ambiguous browsers and non-DOM policy result text", async () => {
   const ambiguous = browserFixture({ candidates: [{ id: "one", family: "chrome" }, { id: "two", family: "chrome" }] });
   await assert.rejects(ambiguous.run({ op: "tabs_list", origins: ["https://example.com"] }), /BROWSER_SELECTION_REQUIRED/);

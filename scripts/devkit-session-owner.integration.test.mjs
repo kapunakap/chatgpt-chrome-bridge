@@ -134,7 +134,7 @@ test("synthetic exclusive wrapper initializes once, gates sockets, and rejects h
   await waitFor(() => f.output().stdout.includes('"id":72'), "Hosted request did not receive an explicit refusal");
   await writeFile(f.release, "synthetic readiness may finish\n");
   await waitFor(async () => (await lstat(f.health).catch(() => null))?.isSocket() && (await lstat(f.actions).catch(() => null))?.isSocket(), "Sockets were not published after valid readiness");
-  assert.deepEqual(await healthProbe(f.health), { ok: true, owner: "devkit", chromeDiscovered: true, userBindingUsable: true, tabsApiUsable: true });
+  assert.deepEqual(await healthProbe(f.health), { ok: true, owner: "devkit", chromeDiscovered: true, userBindingUsable: true, tabsApiUsable: true, interactionProtocol: "2" });
   const records = await f.records();
   const methods = records.filter(value => value.method).map(value => value.method);
   assert.deepEqual(methods.slice(0, 4), ["initialize", "notifications/initialized", "tools/list", "tools/call"]);

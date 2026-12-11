@@ -18,7 +18,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Transform } from "node:stream";
-import { createDevKitActionServer } from "./devkit-actions.mjs";
+import { createDevKitActionServer, INTERACTION_PROTOCOL } from "./devkit-actions.mjs";
 import { consumeInternalResponse, invokeInternalRequest } from "./browserjack-internal-rpc.mjs";
 import {
   claimBridgeSession, devkitReadinessResult, fixedDevKitReadinessRequest, initializeDevKitSession,
@@ -347,6 +347,8 @@ async function createHealthServer({ child, pending, reservedIds, mode }) {
         const result = mode === "devkit"
           ? { ok: true, ...devkitReadinessResult(response) }
           : readinessFromToolResponse(response);
+        if (result.ok && process.env.BROWSERJACK_DEVKIT_ACTIONS_ENABLED === "true")
+          result.interactionProtocol = INTERACTION_PROTOCOL;
         socket.end(`${JSON.stringify(result)}\n`);
       } catch (error) {
         socket.end(`${JSON.stringify(healthFailure(error))}\n`);
