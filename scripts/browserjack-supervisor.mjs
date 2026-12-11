@@ -10,7 +10,8 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { inspectRuntime, signedBrowserServicePaths, writeApproval } from "./browserjack-fingerprint.mjs";
 import { resolveRuntime } from "./browserjack-runtime.mjs";
-import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient } from "./browserjack-guidance.mjs";
+import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient, stripReleaseDirective } from "./browserjack-guidance.mjs";
+import { consumeInternalResponse, invokeInternalRequest } from "./browserjack-internal-rpc.mjs";
 import { idleTimeoutMs, isLocalBrowserMethod, passiveHealthMethod, sleepingHealthResponse } from "./browserjack-idle.mjs";
 
 const defaultManifest = join(
@@ -24,6 +25,8 @@ const defaultApprovalsFile = join(
 );
 const defaultPollMs = 5_000;
 const defaultFullInspectionMs = 300_000;
+const defaultTabCleanupQuietMs = 5 * 60_000;
+const browserTurnMetadataKey = "x-codex-turn-metadata";
 const maxDiagnosticBytes = 16_384;
 // Cold-starting the verified Node REPL can exceed five seconds after a desktop update.
 // Keep initialization bounded, but allow one normal runtime startup to complete.
@@ -41,6 +44,17 @@ function parseMcpMessage(line) {
   } catch {
     return null;
   }
+}
+
+function browserTurnMetadata(id, turnId) {
+  return {
+    installation_id: id,
+    session_id: id,
+    thread_id: id,
+    turn_id: turnId,
+    request_kind: "agent",
+    turn_started_at_unix_ms: Date.now(),
+  };
 }
 
 function sameRpcId(left, right) {
@@ -454,9 +468,11 @@ async function main() {
   const pollMs = numberEnv("BROWSERJACK_RUNTIME_POLL_MS", defaultPollMs);
   const fullInspectionMs = durationEnv("BROWSERJACK_RUNTIME_FULL_INSPECTION_MS", defaultFullInspectionMs);
   const idleMs = idleTimeoutMs(process.env.BROWSERJACK_IDLE_TIMEOUT_MS);
+  const tabCleanupQuietMs = durationEnv("BROWSERJACK_TAB_CLEANUP_QUIET_MS", defaultTabCleanupQuietMs);
   const requestExpiryGraceMs = Math.min(15_000, idleMs || 15_000);
   const baseEnv = { ...process.env };
   const requests = new Map();
+  const cleanups = new WeakMap();
   const guidance = bootstrapGuidance(appPath);
 
   let activeSnapshot;
@@ -513,7 +529,7 @@ async function main() {
 
   function canSleep() {
     return idleDeadline > 0 && !stopping && !transitioning && !blockedReason && activeChild &&
-      protocolPhase === "ready" && !idleReset && !workerSleeping && !requests.size && !pendingMessages.length;
+      protocolPhase === "ready" && !idleReset && !workerSleeping && !requests.size && !pendingMessages.length && !cleanups.get(activeChild).pending.size;
   }
 
   function armIdleTimer() {
@@ -540,6 +556,7 @@ async function main() {
         if (entry.expires <= now) requests.delete(id);
       }
       armRequestExpiry();
+      armHostedTabCleanup();
       armIdleTimer();
     }, Math.min(2_147_483_647, Math.max(1, first - performance.now())));
     requestExpiryTimer.unref();
@@ -629,14 +646,14 @@ async function main() {
     }, mcpHandshakeTimeoutMs);
   }
 
-  function queuePendingMessage(line, message) {
+  function queuePendingMessage(line, message, releaseMetadata = null) {
     const bytes = Buffer.byteLength(`${line}\n`);
     if (!pendingMcpMessageFits(pendingMessages.length, pendingBytes, line)) {
       writeInitializationError(line, "initialization queue is full");
       protocolLog(`rejected ${typeof message?.method === "string" ? message.method : "message"} while initialization queue was full`);
       return false;
     }
-    pendingMessages.push({ line, message, bytes });
+    pendingMessages.push({ line, message, bytes, releaseMetadata });
     pendingBytes += bytes;
     armPendingTimer();
     return true;
@@ -666,15 +683,33 @@ async function main() {
     });
   }
 
-  function queueChildLine(child, line) {
-    const request = parseMcpMessage(line);
+  function queueChildLine(child, line, releaseMetadata = null) {
+    let request = parseMcpMessage(line);
     const browserActivity = isActivity(request);
+    let hostedTurn = null;
+    if (!idleMs && request?.method === "tools/call" && request.params?.name === "js" &&
+        Object.hasOwn(request, "id") && !releaseMetadata &&
+        !Object.hasOwn(request.params._meta ?? {}, browserTurnMetadataKey) &&
+        !Object.hasOwn(request.params._meta ?? {}, "codex/connection-lease")) {
+      // BrowserJack normally supplies a process-local session for these calls.
+      // Own the fallback here so we can finish its turn without borrowing a host identity.
+      const cleanup = cleanups.get(child);
+      hostedTurn = cleanup.hostedTurn ??= browserTurnMetadata(cleanup.hostedSessionId, randomUUID());
+      cleanup.hostedDue = performance.now() + tabCleanupQuietMs;
+      request = {
+        ...request,
+        params: { ...request.params, _meta: { ...request.params._meta, [browserTurnMetadataKey]: hostedTurn } },
+      };
+      line = JSON.stringify(request);
+    }
     if (request?.method && Object.hasOwn(request, 'id')) {
       // A timed-out tunnel request can lose its reply while the shared child
       // stays alive. Release its bookkeeping after the local tool deadline.
       const now = performance.now();
       requests.set(request.id, {
         request,
+        releaseMetadata,
+        hostedTurn,
         expires: now + requestLifetime(request) + requestExpiryGraceMs,
         wakeStartedAt: workerSleeping && browserActivity ? now : null,
       });
@@ -720,7 +755,7 @@ async function main() {
         await beginExternalHandshake(child, item.line);
         return;
       }
-      await queueChildLine(child, item.line);
+      await queueChildLine(child, item.line, item.releaseMetadata);
     }
     if (pendingMessages.length === 0) clearPendingTimer();
   }
@@ -755,6 +790,7 @@ async function main() {
     protocolPhase = "ready";
     protocolLog(`${expected.kind} MCP initialization completed`);
     await flushPendingMessages(child);
+    armHostedTabCleanup();
     if (!idleDeadline && !workerSleeping) noteBrowserActivity();
     else armIdleTimer();
     return true;
@@ -836,10 +872,18 @@ async function main() {
     if (message && handshake && !Object.prototype.hasOwnProperty.call(message, "method")) {
       if (await completeHandshake(child, message)) return;
     }
+    const cleanup = cleanups.get(child);
+    if (consumeInternalResponse(message, cleanup.pending, cleanup.reservedIds)) {
+      armHostedTabCleanup();
+      return;
+    }
     const entry = requests.get(message?.id);
     const request = entry?.request;
     if (message && !message.method) {
       requests.delete(message.id);
+      if (entry?.hostedTurn && cleanup.hostedTurn === entry.hostedTurn) {
+        cleanup.hostedDue = performance.now() + tabCleanupQuietMs;
+      }
       armRequestExpiry();
       if (entry?.wakeStartedAt != null) {
         const elapsed = Math.round(performance.now() - entry.wakeStartedAt);
@@ -848,11 +892,75 @@ async function main() {
         protocolLog(`Chrome worker wake call ms=${elapsed} outcome=${outcome} source=${source}`);
       }
     }
-    process.stdout.write(message ? `${JSON.stringify(addGuidance(message, request, guidance))}\n` : `${line}\n`);
+    if (entry?.releaseMetadata && message && !message.method) {
+      void finishBrowserCall(child, addGuidance(message, request, guidance), entry.releaseMetadata)
+        .then(reply => process.stdout.write(`${JSON.stringify(reply)}\n`))
+        .finally(armIdleTimer);
+    } else {
+      process.stdout.write(message ? `${JSON.stringify(addGuidance(message, request, guidance))}\n` : `${line}\n`);
+    }
     if (request && !message?.method) {
       if (isActivity(request)) noteBrowserActivity();
       else armIdleTimer();
+      armHostedTabCleanup();
     }
+  }
+
+  function armHostedTabCleanup() {
+    const child = activeChild;
+    if (!child) return;
+    const cleanup = cleanups.get(child);
+    clearTimeout(cleanup.hostedTimer);
+    if (!cleanup.hostedTurn || cleanup.hostedCleanup || stopping || blockedReason || transitioning ||
+        protocolPhase !== "ready" || pendingMessages.length || requests.size || cleanup.pending.size) return;
+    cleanup.hostedTimer = setTimeout(() => {
+      if (child !== activeChild || stopping || blockedReason || transitioning ||
+          protocolPhase !== "ready" || pendingMessages.length || requests.size || cleanup.pending.size) return;
+      const metadata = cleanup.hostedTurn;
+      cleanup.hostedTurn = null;
+      cleanup.hostedCleanup = finishSignedChromeTurn(child, metadata).then(ok => {
+        protocolLog(ok ? "Finished inactive Local Chrome tab cleanup" : "Inactive Local Chrome tab cleanup did not complete");
+      }).finally(() => {
+        cleanup.hostedCleanup = null;
+        armIdleTimer();
+      });
+    }, Math.max(1, cleanup.hostedDue - performance.now()));
+    cleanup.hostedTimer.unref();
+  }
+
+  async function finishSignedChromeTurn(child, metadata) {
+    const cleanup = cleanups.get(child);
+    try {
+      const message = await invokeInternalRequest({
+        child,
+        pending: cleanup.pending,
+        reservedIds: cleanup.reservedIds,
+        timeoutMs: 6_000,
+        request: {
+          jsonrpc: "2.0",
+          id: `browserjack-release-${randomUUID()}`,
+          method: "tools/call",
+          params: {
+            name: "turn_ended",
+            arguments: { hook_event_name: "Stop", session_id: metadata.session_id, turn_id: metadata.turn_id },
+            _meta: { [browserTurnMetadataKey]: metadata },
+          },
+        },
+      });
+      return message.result != null && !message.error && message.result.isError !== true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function finishBrowserCall(child, reply, metadata) {
+    const released = await finishSignedChromeTurn(child, metadata);
+    protocolLog(released ? "Finished scoped Chrome browser work" : "Scoped Chrome tab cleanup did not complete");
+    if (!reply.result) return reply;
+    const text = released
+      ? "Local Chrome finished the isolated browser turn and requested normal Chrome tab cleanup."
+      : "Local Chrome could not confirm that it released the tab.";
+    return { ...reply, result: { ...reply.result, content: [...(reply.result.content ?? []), { type: "text", text }] } };
   }
 
   function writeBlockedResponse(line) {
@@ -873,6 +981,16 @@ async function main() {
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const cleanup = {
+      pending: new Map(),
+      reservedIds: new Set(),
+      hostedSessionId: `local-chrome-${randomUUID()}`,
+      hostedTurn: null,
+      hostedTimer: null,
+      hostedDue: 0,
+      hostedCleanup: null,
+    };
+    cleanups.set(child, cleanup);
     protocolPhase = sessionInitializeLine ? "replaying" : "awaiting-init";
     handshake = null;
     clearHandshakeTimer();
@@ -901,6 +1019,10 @@ async function main() {
     });
     child.once("exit", (code, signal) => {
       childLines.close();
+      clearTimeout(cleanup.hostedTimer);
+      for (const waiter of cleanup.pending.values()) waiter.reject(new Error("BrowserJack exited"));
+      cleanup.pending.clear();
+      cleanup.reservedIds.clear();
       if (activeChild !== child || stopping || transitioning) return;
       activeChild = null;
       clearHandshakeTimer();
@@ -1179,6 +1301,11 @@ async function main() {
       let message = parseMcpMessage(line);
       const method = message?.method;
       if (idleReset) await idleReset.done;
+      // Finish the old browser turn before sending work for a new turn.
+      if (activeChild && (method === "tools/call" || method === "initialize")) {
+        const cleanup = cleanups.get(activeChild).hostedCleanup;
+        if (cleanup) await cleanup;
+      }
       if (blockedReason || transitioning || !activeChild || activeChild.stdin.destroyed) {
         writeBlockedResponse(line);
         continue;
@@ -1188,7 +1315,32 @@ async function main() {
         continue;
       }
       const child = activeChild;
+      let releaseMetadata = null;
       if (method === "tools/call" && message.params?.name === "js") {
+        const scoped = stripReleaseDirective(message);
+        if (scoped !== message && Object.hasOwn(message, "id")) {
+          const meta = scoped.params._meta;
+          if (meta && Object.hasOwn(meta, browserTurnMetadataKey)) {
+            process.stdout.write(`${JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: { isError: true, content: [{
+                type: "text",
+                text: "This browser session is managed by the host. Local Chrome cannot release it after an individual browser call.",
+              }] },
+            })}\n`);
+            continue;
+          }
+          releaseMetadata = browserTurnMetadata(`local-chrome-scoped-${randomUUID()}`, "isolated");
+          message = {
+            ...scoped,
+            params: {
+              ...scoped.params,
+              _meta: { ...meta, [browserTurnMetadataKey]: releaseMetadata },
+            },
+          };
+          line = JSON.stringify(message);
+        }
         const updated = await useVerifiedBrowserClient(message, appPath, activeRuntime?.browserClientSha256);
         const missingClient = updated === null || await missingVersionedClient(updated);
         if (blockedReason || transitioning || activeChild !== child || child.stdin.destroyed) {
@@ -1232,10 +1384,10 @@ async function main() {
         continue;
       }
       if (protocolPhase !== "ready") {
-        queuePendingMessage(line, message);
+        queuePendingMessage(line, message, releaseMetadata);
         continue;
       }
-      await queueChildLine(child, line);
+      await queueChildLine(child, line, releaseMetadata);
     }
   } finally {
     stopping = true;

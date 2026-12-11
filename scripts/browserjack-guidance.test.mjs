@@ -5,12 +5,15 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient } from './browserjack-guidance.mjs';
+import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient, stripReleaseDirective } from './browserjack-guidance.mjs';
 
 test('reset and tool listing carry stable guidance without changing schemas', () => {
   const guidance = bootstrapGuidance('/Applications/ChatGPT.app');
   assert.match(guidance, /file:\/\/\/Applications\/ChatGPT.app/);
   assert.doesNotMatch(guidance, /chrome\/26\./);
+  assert.match(guidance, /chrome\.user\.openTabs\(\)/);
+  assert.match(guidance, /chrome\.user\.claimTab\(match\)/);
+  assert.match(guidance, /chrome\.tabs\.list\(\) lists the tabs this session already controls/);
   const schema = {type: 'object', properties: {code: {type: 'string'}}};
   const listing = addGuidance({id: 2, result: {tools: [{name: 'js', inputSchema: schema}]}}, {method: 'tools/list'}, guidance);
   assert.deepEqual(listing.result.tools[0].inputSchema, schema);
@@ -19,6 +22,42 @@ test('reset and tool listing carry stable guidance without changing schemas', ()
   assert.equal(addGuidance(reset, {method: 'tools/call', params: {name: 'js_reset'}}, guidance).result.content.length, 2);
   const failed = {result: {isError: true}};
   assert.equal(addGuidance(failed, {method: 'tools/call', params: {name: 'js_reset'}}, guidance), failed);
+});
+
+test('a session tab listing explains how to find existing user tabs even with cached tool descriptions', () => {
+  const response = {id: 2, result: {content: [{type: 'text', text: '[]'}]}};
+  const request = code => ({method: 'tools/call', params: {name: 'js', arguments: {code}}});
+  const result = addGuidance(response, request('nodeRepl.write(await chrome.tabs.list());'));
+  assert.deepEqual(result.result.content[0], response.result.content[0]);
+  assert.match(result.result.content[1].text, /chrome\.user\.openTabs\(\)/);
+  assert.match(result.result.content[1].text, /chrome\.user\.claimTab\(match\)/);
+  assert.equal(addGuidance(response, request('await tab.title();')), response);
+  assert.equal(addGuidance(response, request('await chrome.user.openTabs();')), response);
+});
+
+test('isolated tab cleanup is requested only by an exact leading directive', () => {
+  const request = code => ({ method: 'tools/call', params: { name: 'js', arguments: { code, timeout_ms: 9_000 } } });
+  const directive = '// Local Chrome: release existing tab after this call';
+  const body = 'var browser = await agent.browsers.get("chrome");';
+  const cleanup = '// Local Chrome: close temporary tabs after this call';
+  assert.deepEqual(stripReleaseDirective(request(cleanup + '\n' + body)), request(body));
+  assert.deepEqual(stripReleaseDirective(request(directive + '\n' + body)), request(body));
+  assert.deepEqual(stripReleaseDirective(request(directive + '\r\n' + body)), request(body));
+  const ordinary = request(body);
+  const lateComment = request(body + '\n' + directive);
+  const literal = request(JSON.stringify(directive) + '\n' + body);
+  assert.equal(stripReleaseDirective(ordinary), ordinary);
+  assert.equal(stripReleaseDirective(lateComment), lateComment);
+  assert.equal(stripReleaseDirective(literal), literal);
+});
+
+test('new-tab calls get cleanup guidance even with an older tool description', () => {
+  const response = {result: {isError: true, content: [{type: 'text', text: 'navigation failed'}]}};
+  const request = {method: 'tools/call', params: {name: 'js', arguments: {code: 'await chrome.tabs.new();'}}};
+  const result = addGuidance(response, request, '');
+  assert.deepEqual(result.result.content[0], response.result.content[0]);
+  assert.match(result.result.content[1].text, /close temporary tabs after this call/);
+  assert.match(result.result.content[1].text, /Pre-existing user tabs stay open/);
 });
 
 test('removed versioned imports are rejected while present and unrelated imports pass', async () => {

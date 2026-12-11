@@ -139,6 +139,12 @@ The installer runs the selected `node` to verify it starts and is version 22 or 
 
 The idle timer is off by default. If you opt in by setting `BROWSERJACK_IDLE_TIMEOUT_MS` in the LaunchAgent, the supervisor resets the worker's JavaScript state after that interval. Chrome tabs stay open and ChatGPT can reconnect by tab ID. The health watcher leaves intentionally sleeping workers asleep. A live status check can wake them.
 
+### Chrome tab cleanup
+
+Local Chrome can release an already-open tab for another chat while keeping the page and its state open. For a self-contained task, ask it to release the tab when it is done.
+
+With worker sleep off, Local Chrome closes its unmarked temporary tabs after five minutes without browser work. Chrome keeps pre-existing tabs and newly opened tabs marked to keep. Temporary tabs used within a single tool call can be cleaned up immediately.
+
 Do not run `connect-tunnel.sh` after persistence is installed. launchd must be the only owner of the tunnel process; use the service commands below instead. If you used a custom `TUNNEL_ALIAS`, `TUNNEL_CLIENT_PROFILE_DIR`, or `CONTROL_PLANE_RUNTIME_API_KEY_FILE`, pass the same override when installing or operating the service.
 
 This is a per-user service. Local Chrome is unavailable while the Mac is powered off, logged out, asleep without network access, or unable to reach OpenAI over outbound HTTPS.

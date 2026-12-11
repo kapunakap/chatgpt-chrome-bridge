@@ -155,7 +155,7 @@ process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "child/ready", par
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
-  log({ kind: "request", pid: process.pid, id: message.id, method: message.method, tool: message.params?.name, code: message.params?.arguments?.code });
+  log({ kind: "request", pid: process.pid, id: message.id, method: message.method, tool: message.params?.name, args: message.params?.arguments, meta: message.params?._meta, code: message.params?.arguments?.code });
   if (message.method === "initialize") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { instructions: "fake" } }) + "\\n");
   } else if (message.method === "tools/list") {
@@ -285,6 +285,43 @@ async function readJsonLines(path) {
 function send(child, message) {
   child.stdin.write(JSON.stringify(message) + "\n");
 }
+
+test("isolated tab cleanup finishes exactly the turn that ran the action", async (t) => {
+  const info = await makeFixture(t);
+  const bridge = launch(info);
+  await waitFor(() => bridge.lines.some(message => message.method === "child/ready"));
+  send(bridge.child, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  await waitForResponse(bridge, 1);
+
+  const directive = "// Local Chrome: close temporary tabs after this call";
+  const code = "read the test page";
+  const metadataKey = "x-codex-turn-metadata";
+  const request = {
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "js", arguments: { code: directive + "\n" + code } },
+  };
+  send(bridge.child, request);
+  const response = await waitForResponse(bridge, 2);
+  assert.equal(response.result.content[0].text, "fake browser action");
+  assert.match(response.result.content[1].text, /finished the isolated browser turn/);
+
+  const calls = (await readJsonLines(info.sessionLog)).filter(entry => entry.method === "tools/call");
+  assert.deepEqual(calls.map(entry => entry.tool), ["js", "turn_ended"]);
+  const [action, cleanup] = calls;
+  const metadata = action.meta[metadataKey];
+  assert.match(metadata.session_id, /^local-chrome-scoped-/);
+  assert.equal(action.code, code);
+  assert.deepEqual(cleanup.args, {
+    hook_event_name: "Stop", session_id: metadata.session_id, turn_id: metadata.turn_id,
+  });
+  assert.deepEqual(cleanup.meta[metadataKey], metadata);
+
+  const hostMetadata = { session_id: "host-test", turn_id: "host-turn" };
+  send(bridge.child, { ...request, id: 3, params: { ...request.params, _meta: { [metadataKey]: hostMetadata } } });
+  const refused = await waitForResponse(bridge, 3);
+  assert.equal(refused.result.isError, true);
+  assert.equal((await readJsonLines(info.sessionLog)).some(entry => entry.id === 3), false);
+});
 
 test("idle sleep waits for browser work and passive probes cannot wake it", async (t) => {
   const info = await makeFixture(t);
