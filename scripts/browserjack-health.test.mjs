@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import {
   blankHealthState,
@@ -20,7 +20,6 @@ import {
   tunnelRuntimeReady,
 } from "./browserjack-health.mjs";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("only bounded serving-session failures are classified as restartable", () => {
   assert.equal(isUserUnavailable("Error: User unavailable"), true);
@@ -119,8 +118,7 @@ test("restart rejects healthy tunnel bookkeeping until launchd has a new PID", a
 });
 
 test("health probe uses the private socket and treats an absent socket as unhealthy", async (t) => {
-  const directory = join(repoRoot, ".git", `health-test-${process.pid}`);
-  await mkdir(directory, { mode: 0o700 });
+  const directory = await mkdtemp(join(tmpdir(), "bj-health-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const socketPath = join(directory, "health.sock");
   let request = "";

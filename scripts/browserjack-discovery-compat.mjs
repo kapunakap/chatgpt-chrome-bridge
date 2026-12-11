@@ -19,6 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Transform } from "node:stream";
 import { createDevKitActionServer } from "./devkit-actions.mjs";
+import { isLocalBrowserMethod, localBrowserMethod, passiveHealthMethod, sleepingHealthResponse } from "./browserjack-idle.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const upstream = process.env.BROWSERJACK_DISCOVERY_UPSTREAM
@@ -303,7 +304,9 @@ async function createHealthServer({ child, pending, reservedIds }) {
       if (request.length > maxHealthRequestBytes) socket.destroy();
     });
     socket.once("end", async () => {
-      if (request.toString("utf8").trim() !== '{"op":"probe"}') {
+      const operation = request.toString("utf8").trim();
+      const passive = operation === '{"op":"watch"}';
+      if (!passive && operation !== '{"op":"probe"}') {
         socket.end(`${JSON.stringify({ ok: false, error: "invalid request" })}\n`);
         return;
       }
@@ -313,6 +316,7 @@ async function createHealthServer({ child, pending, reservedIds }) {
         const response = await new Promise((resolveProbe, rejectProbe) => {
           const timer = setTimeout(() => {
             pending.delete(id);
+            reservedIds.delete(id);
             rejectProbe(new Error("BrowserJack readiness probe timed out"));
           }, healthProbeTimeoutMs);
           pending.set(id, {
@@ -325,7 +329,9 @@ async function createHealthServer({ child, pending, reservedIds }) {
               rejectProbe(error);
             },
           });
-          child.stdin.write(`${JSON.stringify(fixedProbeRequest(id))}\n`, (error) => {
+          const message = fixedProbeRequest(id);
+          message.method = passive ? passiveHealthMethod : localBrowserMethod;
+          child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
             if (!error) return;
             clearTimeout(timer);
             pending.delete(id);
@@ -333,7 +339,10 @@ async function createHealthServer({ child, pending, reservedIds }) {
             rejectProbe(error);
           });
         });
-        socket.end(`${JSON.stringify(readinessFromToolResponse(response))}\n`);
+        const readiness = passive && response?.result?.workerSleeping === true
+          ? sleepingHealthResponse()
+          : readinessFromToolResponse(response);
+        socket.end(`${JSON.stringify(readiness)}\n`);
       } catch (error) {
         socket.end(`${JSON.stringify(healthFailure(error))}\n`);
       }
@@ -391,9 +400,10 @@ async function runProxy(args) {
     if (typeof message.method === "string") {
       sequence += 1;
       const hasId = Object.prototype.hasOwnProperty.call(message, "id");
-      const action = message.method === "server/discover" ? "reject" : "forward";
+      const rejectMethod = message.method === "server/discover" || isLocalBrowserMethod(message.method);
+      const action = rejectMethod ? "reject" : "forward";
       traceRequest(sequence, message.method, hasId ? message.id : undefined, action);
-      if (message.method === "server/discover") {
+      if (rejectMethod) {
         if (hasId) {
           process.stdout.write(`${JSON.stringify({
             jsonrpc: "2.0",
@@ -452,7 +462,7 @@ async function runProxy(args) {
             resolve: message => { clearTimeout(timer); resolveAction(message); },
             reject: error => { clearTimeout(timer); rejectAction(error); },
           });
-          child.stdin.write(JSON.stringify(request) + "\n", error => {
+          child.stdin.write(JSON.stringify({ ...request, method: localBrowserMethod }) + "\n", error => {
             if (!error) return;
             clearTimeout(timer);
             pending.delete(id);

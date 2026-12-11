@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { appendFile, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -39,7 +40,13 @@ async function makeFixture(t) {
   const fakeCli = join(root, "fake-browserjack.mjs");
   const sessionLog = join(root, "sessions.jsonl");
   const doctorMarker = join(root, "doctor-started");
+  const smokeMarker = join(root, "smoke-started");
   const initial = snapshot("1000", "a".repeat(64));
+  const client = join(root, "ChatGPT.app/Contents/Resources/plugins/openai-bundled/plugins/chrome/scripts/browser-client.mjs");
+  const clientBytes = "verified test browser client\n";
+  await mkdir(dirname(client), { recursive: true });
+  await writeFile(client, clientBytes);
+  initial.browserClientSha256 = createHash("sha256").update(clientBytes).digest("hex");
 
   await writeFile(statePath, JSON.stringify({
     mode: "approved",
@@ -50,7 +57,8 @@ async function makeFixture(t) {
   }));
 
   await writeFile(fingerprintModule, `
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 export { signedBrowserServicePaths } from ${JSON.stringify(pathToFileURL(join(repoRoot, "browserjack-fingerprint.mjs")).href)};
 
 async function state() {
@@ -62,16 +70,26 @@ function rejectMode(value) {
   if (value === "mismatched-native-host") throw new Error("native host signature mismatch");
 }
 
-export async function inspectRuntime() {
+export async function inspectRuntime({ approvalsFile, signedUpdate } = {}) {
   const current = await state();
   rejectMode(current.mode);
-  return { ...current.snapshot, approved: current.mode !== "rejected-fingerprint" && current.snapshot.approved !== false };
+  if (signedUpdate && current.rejectSignature) throw new Error("ChatGPT.app strict signature verification failed");
+  const path = approvalsFile ?? join(process.env.HOME, "approvals.json");
+  const approved = await readFile(path, "utf8")
+    .then(s => JSON.parse(s).fingerprint === current.snapshot.fingerprint).catch(() => false);
+  return { ...current.snapshot, approved: approved ||
+    (current.mode !== "rejected-fingerprint" && current.snapshot.approved !== false) };
 }
 
-export async function resolveRuntime() {
+export async function writeApproval(path, snapshot, beforeCommit) {
+  await beforeCommit?.();
+  await writeFile(path, JSON.stringify({fingerprint: snapshot.fingerprint}));
+}
+
+export async function resolveRuntime(options) {
   const current = await state();
   rejectMode(current.mode);
-  if (current.mode === "rejected-fingerprint") {
+  if (!(await inspectRuntime(options)).approved) {
     throw new Error("Unapproved browser runtime fingerprint: " + current.snapshot.fingerprint);
   }
   return { ...current.runtime };
@@ -121,6 +139,10 @@ if (args.includes("doctor")) {
     process.stderr.write("rejected browser fingerprint\\n");
     process.exit(1);
   }
+  if (current.doctorInvalid) {
+    process.stdout.write("{}\\n");
+    process.exit(0);
+  }
   process.stdout.write(JSON.stringify({ ready: true, checks: [{ id: "live", status: "pass" }] }) + "\\n");
   process.exit(0);
 }
@@ -133,11 +155,20 @@ process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "child/ready", par
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
-  log({ kind: "request", pid: process.pid, id: message.id, method: message.method });
+  log({ kind: "request", pid: process.pid, id: message.id, method: message.method, tool: message.params?.name, code: message.params?.arguments?.code });
   if (message.method === "initialize") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { instructions: "fake" } }) + "\\n");
   } else if (message.method === "tools/list") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "js", inputSchema: { type: "object" } }] } }) + "\\n");
+  } else if (message.method === "tools/call" && message.params?.arguments?.title === "Verify Local Chrome bridge") {
+    writeFileSync(process.env.BROWSERJACK_TEST_SMOKE_MARKER, "started\\n");
+    const finish = () => {
+      const result = state().smokeFailure
+        ? {isError: true, content: [{type: "text", text: "Chrome fixture could not be read"}]}
+        : {content: [{type: "text", text: JSON.stringify({title: "Example Domain", chromeAvailable: true})}]};
+      process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: message.id, result}) + "\\n");
+    };
+    void delay(state().smokeDelayMs ?? 0).then(finish);
   } else if (message.method === "tools/call" && message.id !== 99) {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "fake browser action" }] } }) + "\\n");
   }
@@ -158,6 +189,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     fakeCli,
     sessionLog,
     doctorMarker,
+    smokeMarker,
+    client,
     children,
   };
 }
@@ -167,7 +200,7 @@ async function writeState(info, updates) {
   await writeFile(info.statePath, JSON.stringify({ ...current, ...updates }));
 }
 
-function launch(info) {
+function launch(info, extraEnv = {}) {
   const child = spawn(process.execPath, [
     "--experimental-loader", info.loaderPath,
     supervisor, "--", info.fakeCli, "run",
@@ -176,6 +209,7 @@ function launch(info) {
     env: {
       ...process.env,
       NODE_NO_WARNINGS: "1",
+      HOME: info.root,
       CHATGPT_APP_PATH: join(info.root, "ChatGPT.app"),
       BROWSERJACK_MANIFEST_PATH: join(info.root, "manifest.json"),
       BROWSERJACK_APPROVAL_FILE: join(info.root, "approvals.json"),
@@ -183,6 +217,9 @@ function launch(info) {
       BROWSERJACK_TEST_STATE: info.statePath,
       BROWSERJACK_TEST_SESSION_LOG: info.sessionLog,
       BROWSERJACK_TEST_DOCTOR_MARKER: info.doctorMarker,
+      BROWSERJACK_TEST_SMOKE_MARKER: info.smokeMarker,
+      BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES: "false",
+      ...extraEnv,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -249,13 +286,94 @@ function send(child, message) {
   child.stdin.write(JSON.stringify(message) + "\n");
 }
 
+test("idle sleep waits for browser work and passive probes cannot wake it", async (t) => {
+  const info = await makeFixture(t);
+  const bridge = launch(info, { BROWSERJACK_IDLE_TIMEOUT_MS: "300" });
+  const rpc = (id, method, params = {}) => {
+    send(bridge.child, { jsonrpc: "2.0", id, method, params });
+    return waitForResponse(bridge, id);
+  };
+  const childRequests = () => readJsonLines(info.sessionLog);
+  const resets = async () => (await childRequests()).filter(entry => entry.tool === "js_reset");
+  await rpc(1, "initialize");
+  await rpc(2, "tools/call", { name: "js", arguments: { code: "open tab" } });
+  for (const id of [3, 4, 5]) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await rpc(id, "browserjack/health-watch", { name: "js" });
+  }
+  await waitFor(() => bridge.stderr.includes("Chrome worker sleeping after 300 ms"));
+  assert.equal((await resets()).length, 1);
+  const sleeping = await rpc(6, "browserjack/health-watch", { name: "js" });
+  assert.equal(sleeping.result.workerSleeping, true);
+  assert.equal((await childRequests()).some(entry => entry.id === 6), false);
+  await rpc(7, "tools/list");
+  assert.equal((await rpc(8, "browserjack/health-watch", { name: "js" })).result.workerSleeping, true);
+
+  const notice = await rpc(9, "tools/call", { name: "js", arguments: { code: "use old handle" } });
+  assert.equal(notice.result.isError, true);
+  assert.match(notice.result.content[0].text, /This call was not executed.*existing Chrome tab ID/s);
+  assert.equal((await childRequests()).some(entry => entry.id === 9), false);
+  const resumed = await rpc(10, "tools/call", { name: "js", arguments: { code: "reopen same tab" } });
+  assert.equal(resumed.result.content[0].text, "fake browser action");
+  assert.equal((await childRequests()).filter(entry => entry.kind === "session-start").length, 1);
+
+  // This fake browser request deliberately never responds.
+  send(bridge.child, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "js" } });
+  await waitFor(() => childRequests().then(entries => entries.some(entry => entry.id === 99)));
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal((await resets()).length, 1);
+});
+
+test("a fresh signed-client call wakes the worker without a rejected first call", async (t) => {
+  const info = await makeFixture(t);
+  const bridge = launch(info, { BROWSERJACK_IDLE_TIMEOUT_MS: "200" });
+  const rpc = (id, method, params = {}) => {
+    send(bridge.child, { jsonrpc: "2.0", id, method, params });
+    return waitForResponse(bridge, id);
+  };
+  const init = await rpc(1, "initialize");
+  assert.match(init.result.instructions, /Current verified browser bootstrap.*one js call/s);
+  await waitFor(() => bridge.stderr.includes("Chrome worker sleeping after 200 ms"));
+  const repeatedInit = await rpc(2, "initialize");
+  assert.match(repeatedInit.result.instructions, /savedTabId/);
+  const sleeping = await rpc(3, "browserjack/health-watch", { name: "js" });
+  assert.equal(sleeping.result.workerSleeping, true);
+
+  const url = pathToFileURL(join(info.root,
+    "ChatGPT.app/Contents/Resources/plugins/openai-bundled/plugins/chrome/scripts/browser-client.mjs")).href;
+  const code = `var client = await import(${JSON.stringify(url)}); globalThis.agent = await client.setupBrowserRuntime(); await chrome.tabs.get("42");`;
+  const result = await rpc(4, "tools/call", { name: "js", arguments: { code } });
+  assert.equal(result.result.content[0].text, "fake browser action");
+  const records = await readJsonLines(info.sessionLog);
+  assert.equal(records.filter(entry => entry.kind === "request" && entry.id === 4).length, 1);
+  assert.equal(records.filter(entry => entry.kind === "session-start").length, 1);
+  assert.match(bridge.stderr, /wake call ms=\d+ outcome=ok source=hosted/);
+});
+
+test("an unreplied tool call no longer prevents sleep after its deadline", async (t) => {
+  const info = await makeFixture(t);
+  const bridge = launch(info, { BROWSERJACK_IDLE_TIMEOUT_MS: "200" });
+  send(bridge.child, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  await waitForResponse(bridge, 1);
+  send(bridge.child, {
+    jsonrpc: "2.0", id: 99, method: "tools/call",
+    params: { name: "js", arguments: { timeout_ms: 300 } },
+  });
+  await waitFor(() => readJsonLines(info.sessionLog).then(entries => entries.some(entry => entry.id === 99)));
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.doesNotMatch(bridge.stderr, /Chrome worker sleeping/);
+  await waitFor(() => bridge.stderr.includes("Chrome worker sleeping after 200 ms"));
+  send(bridge.child, { jsonrpc: "2.0", id: 2, method: "browserjack/health-watch", params: { name: "js" } });
+  assert.equal((await waitForResponse(bridge, 2)).result.workerSleeping, true);
+});
+
 test("compatible generation replacement uses a fresh supervisor and BrowserJack session", async (t) => {
   const info = await makeFixture(t);
   const first = launch(info);
   await waitFor(() => first.lines.some((message) => message.method === "child/ready"));
   await new Promise((resolve) => setTimeout(resolve, 100));
   send(first.child, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-  assert.equal((await waitForResponse(first, 1)).result.instructions, "fake");
+  assert.match((await waitForResponse(first, 1)).result.instructions, /fake$/);
   send(first.child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} });
   send(first.child, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   await waitForResponse(first, 2);
@@ -278,6 +396,7 @@ test("compatible generation replacement uses a fresh supervisor and BrowserJack 
   await waitFor(() => readJsonLines(info.sessionLog).then((entries) => entries.some((entry) => entry.kind === "request" && entry.id === 99)));
 
   const nextSnapshot = snapshot("1001", "e".repeat(64));
+  nextSnapshot.browserClientSha256 = createHash("sha256").update(await readFile(info.client)).digest("hex");
   await writeState(info, {
     mode: "compatible-pending",
     doctorDelayMs: 2_000,
@@ -285,8 +404,7 @@ test("compatible generation replacement uses a fresh supervisor and BrowserJack 
     snapshot: nextSnapshot,
     runtime: { ...nextSnapshot, codexHome: info.root },
   });
-  // The watcher monitors signed-runtime/host filesystem stamps, not the fake
-  // in-memory catalogue. Simulate the host registration changing as an app update does.
+  // Simulate the native-host registration change that triggers the file watcher.
   await writeFile(join(info.root, "manifest.json"), "{}\n");
   await waitFor(() => readFile(info.doctorMarker, "utf8").then(() => true, () => false));
 
@@ -303,10 +421,14 @@ test("compatible generation replacement uses a fresh supervisor and BrowserJack 
   send(second.child, { jsonrpc: "2.0", id: 10, method: "initialize", params: {} });
   await waitForResponse(second, 10);
   send(second.child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} });
-  send(second.child, { jsonrpc: "2.0", id: 11, method: "tools/list", params: {} });
-  await waitForResponse(second, 11);
-  send(second.child, { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "js", arguments: { code: "new action" } } });
-  await waitForResponse(second, 12);
+  // Keep the pre-upgrade client path and do not request a fresh tool list.
+  const oldPath = pathToFileURL(join(info.root, ".codex/plugins/cache/openai-bundled/chrome/26.901.20858/scripts/browser-client.mjs")).href;
+  const action = "globalThis.agent = await client.setupBrowserRuntime(); await tab.title();";
+  send(second.child, {
+    jsonrpc: "2.0", id: 12, method: "tools/call",
+    params: { name: "js", arguments: { code: `var client = await import(${JSON.stringify(oldPath)}); ${action}` } },
+  });
+  assert.match((await waitForResponse(second, 12)).result?.content?.[0]?.text, /fake browser action/);
 
   const sessions = (await readJsonLines(info.sessionLog)).filter((entry) => entry.kind === "session-start");
   assert.equal(sessions.length, 2);
@@ -316,7 +438,45 @@ test("compatible generation replacement uses a fresh supervisor and BrowserJack 
     (entry) => entry.kind === "request" && entry.pid === sessions[1].pid,
   );
   assert.equal(secondRequests.some((entry) => entry.id === 99), false);
+  assert.equal(secondRequests.some((entry) => entry.method === "tools/list"), false);
+  assert.deepEqual(secondRequests.filter((entry) => entry.id === 12).map((entry) => entry.code),
+    [`var client = await import(${JSON.stringify(pathToFileURL(info.client).href)}); ${action}`]);
   await stopProcess(second.child);
+});
+
+test("a changed fingerprint stays blocked until its reviewed approval appears", async t => {
+  const info = await makeFixture(t);
+  const run = launch(info);
+  send(run.child, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  await waitForResponse(run, 1);
+
+  const update = snapshot("1001", "e".repeat(64), false);
+  await writeState(info, { snapshot: update, runtime: { ...update, codexHome: info.root } });
+  await writeFile(join(info.root, "manifest.json"), "{}\n");
+  await waitFor(() => run.stderr.includes("Unapproved browser runtime fingerprint"));
+  send(run.child, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "js", arguments: { code: "blocked" } } });
+  assert.equal((await waitForResponse(run, 2)).error?.code, -32001);
+  await assert.rejects(readFile(info.doctorMarker), { code: "ENOENT" });
+
+  const exit = waitForExit(run.child);
+  await writeState(info, { snapshot: { ...update, approved: true } });
+  await writeFile(join(info.root, "approvals.json"), "{}\n");
+  await waitFor(() => readFile(info.doctorMarker, "utf8").then(() => true, () => false));
+  assert.equal((await exit).code, 0);
+});
+
+test("exit code zero without a passing live doctor cannot activate the update", async t => {
+  const info = await makeFixture(t);
+  const run = launch(info);
+  send(run.child, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  await waitForResponse(run, 1);
+  const update = snapshot("1001", "a".repeat(64));
+  await writeState(info, { doctorInvalid: true, snapshot: update, runtime: { ...update, codexHome: info.root } });
+  await writeFile(join(info.root, "manifest.json"), "{}\n");
+  await waitFor(() => run.stderr.includes("live compatibility test failed"));
+  send(run.child, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "js", arguments: { code: "blocked" } } });
+  assert.equal((await waitForResponse(run, 2)).error?.code, -32001);
+  assert.equal(run.child.exitCode, null);
 });
 
 test("missing hosts, mismatches, and rejected fingerprints stay fail-closed", async (t) => {
@@ -346,3 +506,69 @@ test("missing hosts, mismatches, and rejected fingerprints stay fail-closed", as
     await stopProcess(run.child);
   }
 });
+
+test("automatic review records a new fingerprint only after the disposable-tab test passes", async t => {
+  const info = await makeFixture(t);
+  const optedIn = { BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES: "true" };
+  const run = launch(info, optedIn);
+  send(run.child, {jsonrpc: "2.0", id: 1, method: "initialize", params: {}});
+  await waitForResponse(run, 1);
+
+  const update = snapshot("1002", "e".repeat(64), false);
+  await writeState(info, {
+    smokeDelayMs: 1200, snapshot: update,
+    runtime: { ...update, codexHome: info.root, browserClientPath: info.client },
+  });
+  await writeFile(join(info.root, "manifest.json"), "{}\n");
+  await waitFor(() => readFile(info.smokeMarker, "utf8").then(() => true, () => false));
+  const approvals = join(info.root, "approvals.json");
+  await assert.rejects(readFile(approvals), {code: "ENOENT"});
+  send(run.child, {jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "js", arguments: {code: "hosted work"}}});
+  assert.equal((await waitForResponse(run, 2)).error?.code, -32001);
+  await waitFor(() => run.stderr.includes("Automatic browser runtime review passed"));
+  assert.equal((await waitForExit(run.child)).code, 0);
+  assert.equal(JSON.parse(await readFile(approvals, "utf8")).fingerprint, update.fingerprint);
+
+  const next = launch(info, optedIn);
+  send(next.child, {jsonrpc: "2.0", id: 3, method: "initialize", params: {}});
+  assert.ok((await waitForResponse(next, 3)).result);
+  send(next.child, {jsonrpc: "2.0", id: 4, method: "tools/call", params: {name: "js", arguments: {code: "hosted work"}}});
+  assert.match((await waitForResponse(next, 4)).result?.content?.[0]?.text, /fake browser action/);
+});
+
+test("automatic review drops its candidate if the runtime changes during the smoke test", async t => {
+  const info = await makeFixture(t);
+  const update = snapshot("1002", "e".repeat(64), false);
+  await writeState(info, {
+    smokeDelayMs: 1200, snapshot: update,
+    runtime: { ...update, codexHome: info.root, browserClientPath: info.client },
+  });
+  const run = launch(info, {BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES: "true"});
+  await waitFor(() => readFile(info.smokeMarker, "utf8").then(() => true, () => false));
+  await writeFile(join(info.root, "manifest.json"), "{}\n");
+  await waitFor(() => run.stderr.includes("Signed runtime changed during automatic review"));
+  await assert.rejects(readFile(join(info.root, "approvals.json")), {code: "ENOENT"});
+});
+
+for (const [name, failure, expected] of [
+  ["signature failure", {rejectSignature: true}, /strict signature verification failed/],
+  ["doctor failure", {doctorFailure: true}, /Live doctor failed/],
+  ["Chrome test failure", {smokeFailure: true}, /Chrome smoke test failed/],
+]) {
+  test(`automatic review leaves the runtime blocked on ${name}`, async t => {
+    const info = await makeFixture(t);
+    const update = snapshot("1002", "e".repeat(64), false);
+    await writeState(info, {
+      ...failure, snapshot: update,
+      runtime: { ...update, codexHome: info.root, browserClientPath: info.client },
+    });
+    const run = launch(info, {BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES: "true"});
+    await waitFor(() => run.stderr.includes("automatic browser runtime review failed:"));
+    assert.match(run.stderr, expected);
+    await assert.rejects(readFile(join(info.root, "approvals.json")), {code: "ENOENT"});
+    if (failure.rejectSignature) await assert.rejects(readFile(info.doctorMarker), {code: "ENOENT"});
+    if (!failure.smokeFailure) await assert.rejects(readFile(info.smokeMarker), {code: "ENOENT"});
+    send(run.child, {jsonrpc: "2.0", id: 5, method: "initialize", params: {}});
+    assert.equal((await waitForResponse(run, 5)).error?.code, -32001);
+  });
+}

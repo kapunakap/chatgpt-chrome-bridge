@@ -6,15 +6,17 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   realpath,
   rename,
-  stat,
-  unlink,
+  rm,
+  rmdir,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -77,8 +79,8 @@ function run(path, args) {
   return { code: result.status ?? 1, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 
-function assertStrictSignature(path, label) {
-  const result = run(CODESIGN, ["--verify", "--strict", path]);
+function assertStrictSignature(path, label, options = []) {
+  const result = run(CODESIGN, ["--verify", "--strict", ...options, path]);
   if (result.code !== 0) {
     throw new Error(`${label} strict signature verification failed: ${result.output.trim()}`);
   }
@@ -97,8 +99,18 @@ function teamIdentifier(appPath) {
   return match[1].trim();
 }
 
-async function sha256(path) {
-  return createHash("sha256").update(await readFile(path)).digest("hex");
+async function sha256(path, seal = null) {
+  const hash = createHash("sha256").update(await readFile(path)).digest("hex");
+  if (seal) {
+    const entry = relative(join(seal.appPath, "Contents"), path);
+    const result = run("/usr/libexec/PlistBuddy", ["-x", "-c",
+      `Print ":files2:${entry}:hash2"`, seal.path]);
+    const data = result.output.match(/<data>([\sA-Za-z0-9+/=]+)<\/data>/u)?.[1];
+    if (result.code !== 0 || !data || Buffer.from(data, "base64").toString("hex") !== hash) {
+      throw new Error(`App signature does not seal the expected bytes of ${entry}`);
+    }
+  }
+  return hash;
 }
 
 export function fingerprintFields(snapshot) {
@@ -269,7 +281,7 @@ export function baselineMatch(snapshot, policy) {
 }
 
 async function assertPrivateApprovalsFile(path) {
-  const details = await stat(path);
+  const details = await lstat(path);
   if (!details.isFile()) throw new Error(`Browser fingerprint approvals are not a file: ${path}`);
   if (typeof process.getuid === "function" && details.uid !== process.getuid()) {
     throw new Error(`Browser fingerprint approvals must be owned by the current user: ${path}`);
@@ -303,24 +315,40 @@ export function approvalMatch(snapshot, approvals) {
   return approvals.find((entry) => entry.fingerprint === fingerprint) ?? null;
 }
 
-export async function writeApproval(path, snapshot) {
-  const existing = await loadApprovals(path);
+export async function writeApproval(path, snapshot, beforeCommit) {
   const fingerprint = fingerprintDigest(snapshot);
-  const retained = existing.filter((entry) => entry.fingerprint !== fingerprint);
-  retained.push({
+  const entry = {
     fingerprint,
     approvedAt: new Date().toISOString(),
     appVersion: snapshot.appVersion,
     buildVersion: snapshot.buildVersion,
     pluginVersion: snapshot.pluginVersion,
     ...fingerprintFields(snapshot),
-  });
+  };
 
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   await chmod(parent, 0o700);
-  const temporary = `${path}.next-${process.pid}`;
+  const stage = await mkdtemp(join(parent, ".browser-approval-"));
+  const lock = `${path}.write-lock`;
+  let locked = false;
   try {
+    // A simultaneous manual review and supervisor review must not overwrite
+    // each other's entries. The lock covers only the short read/merge/write.
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await mkdir(lock, { mode: 0o700 });
+        locked = true;
+        break;
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error;
+        await delay(50);
+      }
+    }
+    if (!locked) throw new Error("Browser runtime approval file is locked");
+    const retained = (await loadApprovals(path)).filter(item => item.fingerprint !== fingerprint);
+    retained.push(entry);
+    const temporary = join(stage, "approvals.json");
     const handle = await open(temporary, "wx", 0o600);
     try {
       await handle.writeFile(`${JSON.stringify({ schemaVersion: 1, fingerprints: retained }, null, 2)}\n`);
@@ -328,10 +356,11 @@ export async function writeApproval(path, snapshot) {
       await handle.close();
     }
     await chmod(temporary, 0o600);
+    await beforeCommit?.();
     await rename(temporary, path);
-  } catch (error) {
-    await unlink(temporary).catch(() => {});
-    throw error;
+  } finally {
+    if (locked) await rmdir(lock);
+    await rm(stage, { recursive: true, force: true });
   }
   return fingerprint;
 }
@@ -341,6 +370,7 @@ export async function inspectRuntime({
   manifestPath = defaultManifestPath,
   approvalsFile = process.env.BROWSERJACK_APPROVAL_FILE ?? defaultApprovalsFile,
   policy = undefined,
+  signedUpdate = false,
 } = {}) {
   const trust = policy ?? await loadPolicy();
   const pluginPath = join(appPath, "Contents/Resources/plugins/openai-bundled/plugins/chrome");
@@ -372,8 +402,33 @@ export async function inspectRuntime({
   if (!allowedOrigins.includes(`chrome-extension://${extensionId}/`)) {
     throw new Error(`Signed Chrome extension ID is not allowed by ${manifestPath}`);
   }
-  assertStrictSignature(bundledNativeHostPath, "ChatGPT.app Chrome native host");
-  assertStrictSignature(nativeHostPath, "Installed Chrome native host");
+  let seal = null;
+  if (signedUpdate) {
+    const { bundleId, teamId, extensionIds } = trust.identity;
+    const developerId = [
+      "anchor apple generic",
+      "certificate 1[field.1.2.840.113635.100.6.2.6] exists",
+      "certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+      `certificate leaf[subject.OU] = ${JSON.stringify(teamId)}`,
+    ].join(" and ");
+    assertStrictSignature(appPath, "ChatGPT.app", ["--deep",
+      `-R=identifier ${JSON.stringify(bundleId)} and ${developerId}`]);
+    assertStrictSignature(bundledNativeHostPath, "ChatGPT.app Chrome native host", [`-R=${developerId}`]);
+    assertStrictSignature(nativeHostPath, "Installed Chrome native host", [`-R=${developerId}`]);
+    const trustedOrigins = new Set(extensionIds.map(id => `chrome-extension://${id}/`));
+    if (manifest.type !== "stdio" ||
+        allowedOrigins.some(origin => !trustedOrigins.has(origin)) ||
+        extensionMetadata.extensionIds.some(id => !extensionIds.includes(id))) {
+      throw new Error("Chrome native host or extension origins fall outside the automatic review policy");
+    }
+    const appRealPath = await realpath(appPath);
+    seal = { appPath: appRealPath, path: join(appRealPath, "Contents/_CodeSignature/CodeResources") };
+    assertContained(join(appRealPath, "Contents/Resources"), await realpath(clientPath), "Signed browser client");
+    assertContained(join(appRealPath, "Contents/Resources"), await realpath(bundledNativeHostPath), "Bundled Chrome native host");
+  } else {
+    assertStrictSignature(bundledNativeHostPath, "ChatGPT.app Chrome native host");
+    assertStrictSignature(nativeHostPath, "Installed Chrome native host");
+  }
   const plugin = await readJson(join(pluginPath, ".codex-plugin/plugin.json"));
   const snapshot = {
     appVersion: plistValue(appPath, "CFBundleShortVersionString"),
@@ -384,11 +439,11 @@ export async function inspectRuntime({
     nativeHostName,
     extensionId,
     extensionIds: extensionMetadata.extensionIds,
-    browserClientSha256: await sha256(clientPath),
+    browserClientSha256: await sha256(await realpath(clientPath), seal),
     browserServicePath,
-    browserServiceSha256: await sha256(browserServicePath),
+    browserServiceSha256: await sha256(browserServicePath, seal),
     nativeHostSha256: await sha256(nativeHostPath),
-    bundledNativeHostSha256: await sha256(bundledNativeHostPath),
+    bundledNativeHostSha256: await sha256(await realpath(bundledNativeHostPath), seal),
   };
   validateIdentity(snapshot, trust);
   const baseline = baselineMatch(snapshot, trust);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +15,7 @@ import {
   pendingMcpMessageFits,
   replayInitialization,
   retryDelay,
+  runDoctor,
   runtimeChangeStamp,
   runtimeGeneration,
   runtimeInspectionReason,
@@ -71,6 +72,34 @@ test("slow runtime inspections cannot overlap", () => {
   assert.equal(canPollRuntime({ transitioning: true }), false);
   assert.equal(canPollRuntime({ stopping: true }), false);
   assert.equal(canPollRuntime({}), true);
+});
+
+test("live doctor timeouts stop the timed-out process group and allow a retry", async t => {
+  const root = await mkdtemp(join(tmpdir(), "browserjack-doctor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = join(root, "doctor.mjs");
+  const pidFile = join(root, "doctor.pid");
+  await writeFile(cli, `
+    import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  const result = await runDoctor(cli, process.env, 800);
+  assert.equal(result.code, 124);
+  assert.equal(isTransientBrowserFailure(result.stderr), true);
+  const pid = Number(await readFile(pidFile, "utf8"));
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      assert.equal(error.code, "ESRCH");
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  // Only this test's process may be stopped in the failure path.
+  try { process.kill(pid, "SIGKILL"); } catch {}
+  assert.fail("The timed-out live doctor was still running");
 });
 
 test("runtime change stamp notices critical runtime file changes", async (t) => {

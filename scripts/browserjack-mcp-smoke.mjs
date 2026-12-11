@@ -3,14 +3,20 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = process.env.BROWSERJACK_COMMAND ?? resolve(repoRoot, "scripts/browserjack-current.sh");
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== "--candidate-cli")) {
+  throw new Error("Usage: browserjack-mcp-smoke.mjs [--candidate-cli PATH]");
+}
+const candidateCli = args[1];
+const candidateRuntime = candidateCli ? JSON.parse(process.env.BROWSERJACK_VALIDATED_RUNTIME_JSON) : null;
 const timeoutMs = 45_000;
-const child = spawn(launcher, ["run"], {
-  cwd: repoRoot,
+const child = spawn(candidateCli ? process.execPath : launcher, candidateCli ? [candidateCli, "run"] : ["run"], {
+  cwd: candidateRuntime?.codexHome ?? repoRoot,
   detached: true,
   env: process.env,
   shell: false,
@@ -55,6 +61,8 @@ function rejectPending(error) {
   pending.clear();
 }
 
+process.once("SIGTERM", () => rejectPending(new Error("Chrome smoke test was interrupted")));
+
 child.once("error", (error) => rejectPending(new Error(`BrowserJack process failed to start: ${error.message}`)));
 child.once("exit", (code, signal) => {
   if (pending.size === 0) return;
@@ -86,10 +94,13 @@ try {
   if (!tools.some((tool) => tool.name === "js")) throw new Error("BrowserJack did not expose the js tool");
 
   const instructions = initialized.result?.instructions ?? "";
-  const browserClientUrl = instructions.match(/file:\/\/\S+browser-client\.mjs/)?.[0];
+  const browserClientUrl = candidateRuntime
+    ? pathToFileURL(candidateRuntime.browserClientPath).href
+    : instructions.match(/file:\/\/\S+browser-client\.mjs/)?.[0];
   if (!browserClientUrl) throw new Error("BrowserJack did not expose its verified browser-client URL");
 
   const sessionId = `bridge-smoke-${randomUUID()}`;
+  const smokeUrl = `https://example.com/#${sessionId}`;
   const code = `
     var smokeStage = 'import-client';
     var smokeTab;
@@ -123,11 +134,12 @@ try {
     smokeStage = 'create-tab';
     smokeTab = await smokeChrome.tabs.new();
     smokeStage = 'navigate-example';
-    await smokeTab.goto("https://example.com");
+    await smokeTab.goto(${JSON.stringify(smokeUrl)});
     smokeStage = 'wait-dom';
     await smokeTab.playwright.waitForLoadState({ state: "domcontentloaded", timeoutMs: 10000 });
     smokeStage = 'read-title';
     var smokeTitle = await smokeTab.title();
+    if (await smokeTab.url() !== ${JSON.stringify(smokeUrl)}) throw new Error('Wrong smoke tab URL');
     smokeStage = 'close-tab';
     await smokeTab.close();
     smokeTab = undefined;
@@ -157,9 +169,15 @@ try {
     throw new Error(`BrowserJack browser smoke call failed: ${failure}`);
   }
 
-  const rendered = JSON.stringify(toolResponse.result?.content ?? []);
-  if (!rendered.includes("Example Domain") || !rendered.includes("chromeAvailable\\\":true")) {
-    throw new Error(`Unexpected browser smoke result: ${rendered}`);
+  const text = toolResponse.result?.content?.find(block => block?.type === "text")?.text;
+  let report;
+  try {
+    report = JSON.parse(text);
+  } catch {
+    throw new Error("Chrome smoke did not return a JSON result");
+  }
+  if (report?.title !== "Example Domain" || report?.chromeAvailable !== true) {
+    throw new Error("Chrome smoke did not return the expected fixture title and backend");
   }
 
   console.log("mcp_initialized=true");
@@ -174,6 +192,12 @@ try {
   clearTimeout(timeout);
   child.stdin.end();
   lines.close();
+  const forcedStop = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+    }
+  }, 2_500);
+  forcedStop.unref();
   if (child.pid) {
     try {
       process.kill(-child.pid, "SIGTERM");

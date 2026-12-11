@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bootstrapGuidance, addGuidance, missingVersionedClient } from './browserjack-guidance.mjs';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient } from './browserjack-guidance.mjs';
 
 test('reset and tool listing carry stable guidance without changing schemas', () => {
   const guidance = bootstrapGuidance('/Applications/ChatGPT.app');
@@ -22,4 +27,50 @@ test('removed versioned imports are rejected while present and unrelated imports
   assert.equal(await missingVersionedClient(request(code), async () => false), true);
   assert.equal(await missingVersionedClient(request(code), async () => true), false);
   assert.equal(await missingVersionedClient(request('await import("node:path")'), async () => false), false);
+});
+
+test('only a leading import from the real cache maps to the verified client', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'browserjack-import-'));
+  t.after(() => rm(home, {recursive: true, force: true}));
+  const app = join(home, 'ChatGPT.app');
+  const client = join(app, 'Contents/Resources/plugins/openai-bundled/plugins/chrome/scripts/browser-client.mjs');
+  const cached = join(home, '.codex/plugins/cache/openai-bundled/chrome/26.901.20858/scripts/browser-client.mjs');
+  const clientBytes = 'verified browser client\n';
+  const hash = createHash('sha256').update(clientBytes).digest('hex');
+  await mkdir(dirname(client), {recursive: true});
+  await writeFile(client, clientBytes);
+  const action = '; globalThis.agent = await client.setupBrowserRuntime(); await chrome.tabs.get("42");';
+  const request = code => ({
+    id: 9, method: 'tools/call',
+    params: {name: 'js', arguments: {code, timeout_ms: 9000}, _meta: {test: true}},
+  });
+  const original = request(`var client = await import('${pathToFileURL(cached).href}')${action}`);
+  const expected = request(`var client = await import(${JSON.stringify(pathToFileURL(client).href)})${action}`);
+  assert.deepEqual(await useVerifiedBrowserClient(original, app, hash, home), expected);
+  assert.equal(startsWithBrowserSetup(expected, app), true);
+  assert.equal(await useVerifiedBrowserClient(original, app, 'a'.repeat(64), home), null);
+
+  await mkdir(dirname(cached), {recursive: true});
+  await writeFile(cached, 'old browser client');
+  assert.deepEqual(await useVerifiedBrowserClient(original, app, hash, home), expected);
+  const unrelated = [
+    request(`await import('${pathToFileURL(cached.replace(home + '/', '/outside/')).href}');`),
+    request(`// comment\n${original.params.arguments.code}`),
+    request(`await import(\`${pathToFileURL(cached).href}\\\${someVariable}\`);`),
+    request(`await import("file://bad-host${cached}");`),
+    request('await import("node:path");'),
+  ];
+  for (const call of unrelated) assert.equal(await useVerifiedBrowserClient(call, app, hash, home), call);
+});
+
+test('wake accepts actual setup through the signed client and rejects stale handles', () => {
+  const app = '/Applications/ChatGPT.app';
+  const path = app + '/Contents/Resources/plugins/openai-bundled/plugins/chrome/scripts/browser-client.mjs';
+  const request = code => ({method: 'tools/call', params: {name: 'js', arguments: {code}}});
+  const setup = `var client = await import("file://${path}"); globalThis.agent = await client.setupBrowserRuntime();`;
+  assert.equal(startsWithBrowserSetup(request(setup + ' await chrome.tabs.get("42");'), app), true);
+  assert.equal(startsWithBrowserSetup(request(`const { setupBrowserRuntime } = await import('${path}');\nconst agent = await setupBrowserRuntime();`), app), true);
+  assert.equal(startsWithBrowserSetup(request('// ' + setup + '\nawait tab.title();'), app), false);
+  assert.equal(startsWithBrowserSetup(request(setup.replace(path, '/tmp/browser-client.mjs')), app), false);
+  assert.equal(startsWithBrowserSetup(request(setup.replace('client.setupBrowserRuntime', 'oldClient.setupBrowserRuntime')), app), false);
 });

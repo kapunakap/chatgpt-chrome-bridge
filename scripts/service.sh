@@ -207,7 +207,8 @@ render_plist() {
     "$STDOUT_LOG" \
     "$STDERR_LOG" \
     "${CHATGPT_APP_PATH:-}" \
-    "${BROWSERJACK_DEVKIT_ACTIONS_ENABLED:-false}" <<'PY'
+    "${BROWSERJACK_DEVKIT_ACTIONS_ENABLED:-false}" \
+    "${BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES:-false}" <<'PY'
 import plistlib
 import sys
 
@@ -223,6 +224,7 @@ import sys
     stderr_log,
     chatgpt_app_path,
     devkit_actions_enabled,
+    auto_review_signed_updates,
 ) = sys.argv[1:]
 
 environment = {
@@ -234,6 +236,8 @@ if chatgpt_app_path:
     environment["CHATGPT_APP_PATH"] = chatgpt_app_path
 if devkit_actions_enabled == "true":
     environment["BROWSERJACK_DEVKIT_ACTIONS_ENABLED"] = "true"
+if auto_review_signed_updates == "true":
+    environment["BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES"] = "true"
 
 value = {
     "Label": label,

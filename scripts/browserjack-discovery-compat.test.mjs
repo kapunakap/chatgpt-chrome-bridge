@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,16 +11,10 @@ import test from "node:test";
 
 const scriptsRoot = dirname(fileURLToPath(import.meta.url));
 const wrapper = resolve(scriptsRoot, "browserjack-discovery-compat.mjs");
-const repoRoot = resolve(scriptsRoot, "..");
-let socketSequence = 0;
 
 async function makeFakeChild(t) {
   const directory = await mkdtemp(join(tmpdir(), "browserjack-discovery-compat-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  socketSequence += 1;
-  const socketDirectory = join(repoRoot, ".git", `bj-health-${process.pid}-${socketSequence}`);
-  await mkdir(socketDirectory, { mode: 0o700 });
-  t.after(() => rm(socketDirectory, { recursive: true, force: true }));
   const childPath = join(directory, "fake-browserjack.mjs");
   await writeFile(childPath, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
@@ -33,7 +27,7 @@ if (args[0] === "run") {
     let message;
     try { message = JSON.parse(line); } catch {}
     if (
-      message?.method === "tools/call"
+      ["browserjack/local-browser-call", "browserjack/health-watch"].includes(message?.method)
       && typeof message.id === "number"
       && message.id >= 100_000_000
     ) {
@@ -70,7 +64,7 @@ if (args[0] === "run") {
   return {
     childPath,
     logPath: join(directory, "fake-browserjack.log"),
-    socketPath: join(socketDirectory, "health.sock"),
+    socketPath: join(directory, "health.sock"),
   };
 }
 
@@ -298,6 +292,10 @@ test("serves only the fixed probe through the existing private BrowserJack sessi
   const rejected = JSON.parse(await requestSocket(fake.socketPath, '{"op":"probe","code":"arbitrary"}\n'));
   assert.deepEqual(rejected, { ok: false, error: "invalid request" });
 
+  const forged = { jsonrpc: "2.0", id: 6, method: "browserjack/local-browser-call", params: { name: "js" } };
+  proxy.child.stdin.write(JSON.stringify(forged) + "\n");
+  await waitFor(() => proxy.output().stdout.includes('"code":-32601'), "external private method was not rejected");
+
   const probe = JSON.parse(await requestSocket(fake.socketPath, '{"op":"probe"}\n'));
   assert.deepEqual(probe, {
     ok: true,
@@ -314,7 +312,7 @@ test("serves only the fixed probe through the existing private BrowserJack sessi
   const logLines = (await readFile(fake.logPath, "utf8")).trim().split("\n");
   assert.equal(logLines.filter((line) => line === "started").length, 1);
   const injected = JSON.parse(logLines.find((line) => line.startsWith("{")));
-  assert.equal(injected.method, "tools/call");
+  assert.equal(injected.method, "browserjack/local-browser-call");
   assert.equal(injected.params.name, "js");
   assert.equal(Object.hasOwn(injected.params, "_meta"), false);
   assert.equal(typeof injected.id, "number");

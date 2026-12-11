@@ -8,7 +8,11 @@
     "bundleId": "com.openai.codex",
     "teamId": "2DC432GLL2",
     "nativeHostName": "com.openai.codexextension",
-    "preferredExtensionId": "hehggadaopoacecdllhhajmbjkdcmajg"
+    "preferredExtensionId": "hehggadaopoacecdllhhajmbjkdcmajg",
+    "extensionIds": [
+      "hehggadaopoacecdllhhajmbjkdcmajg",
+      "odlomjlbamekndcpllcnffbgeohgkmjh"
+    ]
   },
   "fingerprints": [
     {

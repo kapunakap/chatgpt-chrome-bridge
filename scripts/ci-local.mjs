@@ -27,13 +27,14 @@ for (const name of [
 ]) checks.push([name, "node", ["--test", "scripts/" + name + ".test.mjs"], 35_000]);
 checks.push(["runtime-review-policy", "bash", ["scripts/review-browserjack-update.test.sh"], 35_000]);
 const prepared = "$" + "{CODEX_HOME:-$HOME/.codex}/chatgpt-browser-bridge/browserjack/$ADAPTER_ID";
+const userHomePrefix = "/Users";
 checks.push(["public-defaults-policy", "bash", ["-lc", [
   "grep -Fq '" + prepared + "' scripts/browserjack-current.sh",
   "grep -Fq '" + prepared + "' scripts/prepare-browserjack.sh",
   "grep -Fq '" + prepared + "' scripts/review-browserjack-update.sh",
   "! git grep -n -F 'Library/Application Support/chatgpt-browser-bridge/browserjack' -- scripts README.md SECURITY.md ':!scripts/ci-local.mjs'",
   "! git grep -n -F 'Library/Application Support/browserjack/verified-builds.json' -- scripts README.md SECURITY.md ':!scripts/ci-local.mjs'",
-  "! git grep -n '/Users/' -- scripts README.md SECURITY.md ':!scripts/ci-local.mjs'",
+  "! git grep -n '" + userHomePrefix + "/'",
   "! git grep -nE 'tunnel_[a-z0-9]{32}'",
 ].join(" && ")], 10_000]);
 if (full) checks.push(["browserjack-upgrade-process", "node", ["--test", "scripts/browserjack-upgrade-process.test.mjs"], 90_000]);

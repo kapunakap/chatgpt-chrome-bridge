@@ -6,6 +6,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sleepingHealthResponse } from "./browserjack-idle.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const defaultHealthSocket = process.env.BROWSERJACK_HEALTH_SOCKET ?? join(
@@ -101,6 +102,21 @@ export function nextHealthDecision(previous, probe, now = Date.now(), {
   minimumRestartIntervalMs = minRestartIntervalMs,
 } = {}) {
   const base = { ...blankHealthState(), ...(previous ?? {}) };
+  if (probe.ok && probe.workerSleeping) {
+    return {
+      action: "sleeping",
+      state: {
+        ...base,
+        status: "sleeping",
+        consecutiveUserUnavailable: 0,
+        consecutiveRestartableFailures: 0,
+        restartAttemptedSinceHealthy: false,
+        lastProbeAt: now,
+        lastFailureKind: null,
+        lastFailure: null,
+      },
+    };
+  }
   if (probe.ok) {
     return {
       action: "healthy",
@@ -155,6 +171,7 @@ export function nextHealthDecision(previous, probe, now = Date.now(), {
 export async function probeBrowserJack({
   socketPath = defaultHealthSocket,
   timeout = defaultProbeTimeoutMs,
+  wake = true,
 } = {}) {
   try {
     const response = await new Promise((resolveProbe, rejectProbe) => {
@@ -169,7 +186,7 @@ export async function probeBrowserJack({
       };
       socket.setEncoding("utf8");
       socket.setTimeout(timeout, () => finish(rejectProbe, new Error("BrowserJack health socket timed out")));
-      socket.once("connect", () => socket.end('{"op":"probe"}\n'));
+      socket.once("connect", () => socket.end(JSON.stringify({ op: wake ? "probe" : "watch" }) + "\n"));
       socket.on("data", (chunk) => {
         body = `${body}${chunk}`;
         if (body.length > 4_096) {
@@ -183,6 +200,7 @@ export async function probeBrowserJack({
     if (value?.ok !== true) {
       return failedProbeFromResponse(value);
     }
+    if (!wake && value.workerSleeping === true) return sleepingHealthResponse();
     const readiness = {
       chromeDiscovered: value.chromeDiscovered === true,
       userBindingUsable: value.userBindingUsable === true,
@@ -337,7 +355,7 @@ export async function restartLaunchAgentAndWait({
 
 export async function runHealthCycle({
   state = blankHealthState(),
-  probe = () => probeBrowserJack(),
+  probe = () => probeBrowserJack({ wake: false }),
   restart = () => restartLaunchAgentAndWait(),
   now = Date.now,
   sleepFn = sleep,
@@ -433,8 +451,11 @@ export function parseProbeTimeout(args) {
 
 async function main() {
   const command = process.argv[2] ?? "probe";
-  if (command === "probe") {
-    const result = await probeBrowserJack({ timeout: parseProbeTimeout(process.argv.slice(3)) });
+  if (command === "probe" || command === "watch-probe") {
+    const result = await probeBrowserJack({
+      timeout: parseProbeTimeout(process.argv.slice(3)),
+      wake: command === "probe",
+    });
     outputProbe(result);
     process.exitCode = result.ok ? 0 : 2;
     return;

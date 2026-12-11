@@ -118,6 +118,23 @@ test("identity mismatches and divergent native hosts fail closed", () => {
   );
 });
 
+test("simultaneous approvals preserve both fingerprints and commit guards reject changes", async t => {
+  const root = await mkdtemp(join(tmpdir(), "browserjack-review-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const approvals = join(root, "approvals.json");
+  const first = snapshot();
+  const next = snapshot({browserClientSha256: "4".repeat(64)});
+  await Promise.all([writeApproval(approvals, first), writeApproval(approvals, next)]);
+  const saved = await loadApprovals(approvals);
+  assert.equal(saved.length, 2);
+  assert.ok(approvalMatch(first, saved));
+  assert.ok(approvalMatch(next, saved));
+  await assert.rejects(writeApproval(approvals, snapshot({browserClientSha256: "5".repeat(64)}), () => {
+    throw new Error("runtime changed");
+  }), /runtime changed/);
+  assert.deepEqual(await loadApprovals(approvals), saved);
+});
+
 test("local approvals are atomic, private, and match exact fingerprints", async () => {
   const root = await mkdtemp(join(tmpdir(), "browserjack-approval-test-"));
   const path = join(root, "nested", "approvals.json");

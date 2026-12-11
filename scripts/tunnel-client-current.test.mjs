@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,7 +10,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const shim = resolve(repoRoot, "scripts/tunnel-client-current.sh");
 
 test("tunnel-client shim accepts 0.0.14 and rejects the previous current version", async (t) => {
-  const directory = await mkdtemp(join(repoRoot, ".git", "tunnel-client-current-test-"));
+  const directory = await mkdtemp(join(tmpdir(), "tunnel-client-current-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const fake = join(directory, "tunnel-client");
   await writeFile(fake, `#!/usr/bin/env bash

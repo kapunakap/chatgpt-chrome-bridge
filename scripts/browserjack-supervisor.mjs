@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFile, stat } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { inspectRuntime, signedBrowserServicePaths } from "./browserjack-fingerprint.mjs";
+import { inspectRuntime, signedBrowserServicePaths, writeApproval } from "./browserjack-fingerprint.mjs";
 import { resolveRuntime } from "./browserjack-runtime.mjs";
-import { bootstrapGuidance, addGuidance, missingVersionedClient } from "./browserjack-guidance.mjs";
+import { bootstrapGuidance, addGuidance, missingVersionedClient, startsWithBrowserSetup, useVerifiedBrowserClient } from "./browserjack-guidance.mjs";
+import { idleTimeoutMs, isLocalBrowserMethod, passiveHealthMethod, sleepingHealthResponse } from "./browserjack-idle.mjs";
 
 const defaultManifest = join(
   process.env.HOME || "/unknown",
@@ -28,6 +31,7 @@ const mcpHandshakeTimeoutMs = 15_000;
 const maxPendingMcpMessages = 32;
 const maxPendingMcpBytes = 1_048_576;
 const mcpInitializationErrorCode = -32002;
+const unapprovedFingerprint = "Unapproved browser runtime fingerprint:";
 
 function parseMcpMessage(line) {
   try {
@@ -43,6 +47,12 @@ function sameRpcId(left, right) {
   return (typeof left === "string" || typeof left === "number" || left === null) &&
     (typeof right === "string" || typeof right === "number" || right === null) &&
     left === right;
+}
+
+const defaultBrowserCallTimeoutMs = 30_000;
+export function requestLifetime(request) {
+  const timeout = request?.params?.name === "js" && request.params.arguments?.timeout_ms;
+  return Number.isSafeInteger(timeout) && timeout > 0 ? timeout : defaultBrowserCallTimeoutMs;
 }
 
 export function mcpMessageDisposition(phase, message) {
@@ -106,6 +116,7 @@ async function statToken(path) {
 export async function runtimeChangeStamp({
   appPath = defaultApp,
   manifestPath = defaultManifest,
+  approvalsFile,
   arch = process.arch,
 } = {}) {
   const pluginPath = join(appPath, "Contents/Resources/plugins/openai-bundled/plugins/chrome");
@@ -122,6 +133,9 @@ export async function runtimeChangeStamp({
     join(pluginPath, "extension-host/macos", arch, "ChatGPT for Chrome"),
     manifestPath,
   ];
+  if (approvalsFile) paths.push(approvalsFile);
+  paths.push(process.env.BROWSERJACK_RUNTIME_REGISTRY ??
+    join(homedir(), "Library/Application Support/OpenAI/Codex/chrome-native-hosts-v2.json"));
   let manifestMarker = "";
   try {
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
@@ -245,13 +259,24 @@ function probeFailureText(probe) {
   return diagnosticText(probe.stdout);
 }
 
+function doctorPassed(probe) {
+  if (probe.code !== 0) return false;
+  try {
+    const report = JSON.parse(probe.stdout);
+    return report.ready === true && Array.isArray(report.checks) &&
+      report.checks.some(check => check?.id === "live" && check.status === "pass");
+  } catch {
+    return false;
+  }
+}
+
 export function isTransientBrowserFailure(value) {
   const text = diagnosticText(value).toLowerCase();
   if (!text) return false;
   if (/(sandbox_apply|strict signature|byte-identical|unexpected|unsupported|protocol|interface|extension metadata)/u.test(text)) {
     return false;
   }
-  return /(no browser|no .*backend|chrome .*unavailable|chrome .*not connected|browser .*not connected|native messaging.*(unavailable|connect|running)|connection.*chrome)/u.test(text);
+  return /(user unavailable|no browser|no .*backend|chrome .*unavailable|chrome .*not connected|browser .*not connected|native messaging.*(unavailable|connect|running)|connection.*chrome|(?:live doctor|runtime handshake) timed out)/u.test(text);
 }
 
 export function retryDelay(attempt) {
@@ -276,12 +301,21 @@ function runtimeEnvironment(base, runtime) {
   return env;
 }
 
-function runDoctor(cliPath, env) {
-  return new Promise((resolveDoctor) => {
-    const child = spawn(process.execPath, [cliPath, "doctor", "--live", "--json"], {
+export function runDoctor(cliPath, env, timeoutMs = 45_000, signal) {
+  return runCheck([cliPath, "doctor", "--live", "--json"], env, "live doctor", timeoutMs, signal);
+}
+
+function runCheck(args, env, label, timeoutMs, signal) {
+  return new Promise((resolveCheck) => {
+    if (signal?.aborted) {
+      resolveCheck({ code: 1, stdout: "", stderr: `${label} was interrupted` });
+      return;
+    }
+    const child = spawn(process.execPath, args, {
       env,
       cwd: env.CODEX_HOME || process.cwd(),
       shell: false,
+      detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -292,23 +326,31 @@ function runDoctor(cliPath, env) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      resolveDoctor(result);
+      signal?.removeEventListener("abort", abort);
+      resolveCheck(result);
     };
+    const abort = () => {
+      if (label === "Chrome smoke test") child.kill("SIGTERM");
+      else killGroup(child, "SIGTERM");
+    };
+    signal?.addEventListener("abort", abort, { once: true });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout = `${stdout}${chunk}`.slice(-maxDiagnosticBytes); });
     child.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk}`.slice(-maxDiagnosticBytes); });
     child.once("error", (error) => finish({ code: 1, stdout, stderr: error.message }));
-    child.once("exit", (code, signal) => finish({
+    child.once("close", (code, signal) => finish({
       code: typeof code === "number" ? code : 1,
       signal,
       stdout,
       stderr,
     }));
     timer = setTimeout(() => {
-      killGroup(child, "SIGKILL");
-      finish({ code: 124, stdout, stderr: `${stderr}\nlive doctor timed out` });
-    }, 45_000);
+      // The smoke runner handles SIGTERM and cleans up its own browser child.
+      if (label === "Chrome smoke test") abort();
+      else killGroup(child, "SIGKILL");
+      finish({ code: 124, stdout, stderr: `${stderr}\n${label} timed out` });
+    }, timeoutMs);
   });
 }
 
@@ -318,6 +360,60 @@ function killGroup(child, signal) {
     process.kill(-child.pid, signal);
   } catch {
     // The child may already have exited.
+  }
+}
+
+export async function reviewRuntimeUpdate(snapshot, runtimePaths, cliPath, baseEnv, signal) {
+  signal?.throwIfAborted();
+  const generation = runtimeGeneration(snapshot);
+  const originalStamp = await runtimeChangeStamp(runtimePaths);
+  const inspectCandidate = async () => {
+    const current = await inspectRuntime({ ...runtimePaths, signedUpdate: true });
+    if (runtimeGeneration(current) !== generation || await runtimeChangeStamp(runtimePaths) !== originalStamp) {
+      throw new Error("Signed runtime changed during automatic review");
+    }
+    return current;
+  };
+  const candidate = await inspectCandidate();
+  const staged = await mkdtemp(join(tmpdir(), "local-chrome-review-"));
+  try {
+    const approvalsFile = join(staged, "approvals.json");
+    await writeApproval(approvalsFile, candidate);
+    const runtime = await resolveRuntime({ ...runtimePaths, approvalsFile });
+    if (runtimeGeneration(runtime) !== generation || await runtimeChangeStamp(runtimePaths) !== originalStamp) {
+      throw new Error("Signed runtime changed during automatic review");
+    }
+    if (runtime.runtimeSource === "v2-registry") {
+      const resources = await realpath(join(runtimePaths.appPath, "Contents/Resources"));
+      if (![runtime.nodePath, runtime.nodeReplPath, ...runtime.nodeModuleDirs].every(path => path.startsWith(resources + "/"))) {
+        throw new Error("Automatic review requires node and node_repl from the signed app");
+      }
+    }
+    const env = runtimeEnvironment({
+      ...baseEnv,
+      BROWSERJACK_APPROVAL_FILE: approvalsFile,
+      BROWSERJACK_VERIFIED_BUILDS_FILE: join(staged, "verified-builds.json"),
+    }, runtime);
+    const doctor = await runDoctor(cliPath, env, 45_000, signal);
+    if (!doctorPassed(doctor)) {
+      throw new Error(`Live doctor failed: ${probeFailureText(doctor)}`);
+    }
+    signal?.throwIfAborted();
+    await inspectCandidate();
+    const smoke = await runCheck([
+      fileURLToPath(new URL("./browserjack-mcp-smoke.mjs", import.meta.url)),
+      "--candidate-cli", cliPath,
+    ], env, "Chrome smoke test", 53_000, signal);
+    if (smoke.code !== 0 || !/^example_title=Example Domain$/m.test(smoke.stdout)) {
+      throw new Error(`Chrome smoke test failed: ${smoke.code === 124 ? "timed out" : probeFailureText(smoke)}`);
+    }
+    await writeApproval(runtimePaths.approvalsFile, candidate, async () => {
+      signal?.throwIfAborted();
+      await inspectCandidate();
+    });
+    return { ...candidate, approved: true };
+  } finally {
+    await rm(staged, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -352,8 +448,13 @@ async function main() {
   const appPath = process.env.CHATGPT_APP_PATH || defaultApp;
   const manifestPath = process.env.BROWSERJACK_MANIFEST_PATH || defaultManifest;
   const approvalsFile = process.env.BROWSERJACK_APPROVAL_FILE || defaultApprovalsFile;
+  const runtimePaths = { appPath, manifestPath, approvalsFile };
+  const autoReview = process.env.BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES === "true";
+  const shutdown = new AbortController();
   const pollMs = numberEnv("BROWSERJACK_RUNTIME_POLL_MS", defaultPollMs);
   const fullInspectionMs = durationEnv("BROWSERJACK_RUNTIME_FULL_INSPECTION_MS", defaultFullInspectionMs);
+  const idleMs = idleTimeoutMs(process.env.BROWSERJACK_IDLE_TIMEOUT_MS);
+  const requestExpiryGraceMs = Math.min(15_000, idleMs || 15_000);
   const baseEnv = { ...process.env };
   const requests = new Map();
   const guidance = bootstrapGuidance(appPath);
@@ -384,6 +485,12 @@ async function main() {
   let runtimeStamp = null;
   let inspectionInFlight = false;
   let lastInspectionAt = 0;
+  let idleDeadline = 0;
+  let idleTimer = null;
+  let requestExpiryTimer = null;
+  let idleReset = null;
+  let workerSleeping = false;
+  let explainWake = false;
 
   function protocolLog(message) {
     process.stderr.write(`browserjack: ${message}\n`);
@@ -397,6 +504,106 @@ async function main() {
   function clearPendingTimer() {
     if (pendingTimer) clearTimeout(pendingTimer);
     pendingTimer = null;
+  }
+
+  function clearIdleTimer() {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+
+  function canSleep() {
+    return idleDeadline > 0 && !stopping && !transitioning && !blockedReason && activeChild &&
+      protocolPhase === "ready" && !idleReset && !workerSleeping && !requests.size && !pendingMessages.length;
+  }
+
+  function armIdleTimer() {
+    clearIdleTimer();
+    if (!canSleep()) return;
+    idleTimer = setTimeout(beginIdleReset, Math.max(0, idleDeadline - performance.now()));
+    idleTimer.unref();
+  }
+
+  function noteBrowserActivity() {
+    idleDeadline = idleMs ? performance.now() + idleMs : 0;
+    armIdleTimer();
+  }
+
+  function armRequestExpiry() {
+    if (requestExpiryTimer) clearTimeout(requestExpiryTimer);
+    requestExpiryTimer = null;
+    let first = Infinity;
+    for (const entry of requests.values()) first = Math.min(first, entry.expires);
+    if (!Number.isFinite(first)) return;
+    requestExpiryTimer = setTimeout(() => {
+      const now = performance.now();
+      for (const [id, entry] of requests) {
+        if (entry.expires <= now) requests.delete(id);
+      }
+      armRequestExpiry();
+      armIdleTimer();
+    }, Math.min(2_147_483_647, Math.max(1, first - performance.now())));
+    requestExpiryTimer.unref();
+  }
+
+  function forgetRequests() {
+    requests.clear();
+    armRequestExpiry();
+  }
+
+  function finishIdleReset() {
+    if (!idleReset) return;
+    const reset = idleReset;
+    idleReset = null;
+    clearTimeout(reset.timer);
+    reset.finish();
+  }
+
+  function beginIdleReset() {
+    idleTimer = null;
+    if (!canSleep()) return;
+    if (performance.now() < idleDeadline) {
+      armIdleTimer();
+      return;
+    }
+    const child = activeChild;
+    const id = `browserjack-idle-reset-${randomUUID()}`;
+    const done = Promise.withResolvers();
+    const reset = {
+      id,
+      done: done.promise,
+      finish: done.resolve,
+      timer: setTimeout(() => {
+        if (idleReset === reset) void setBlocked("idle reset timed out", true);
+      }, mcpHandshakeTimeoutMs),
+    };
+    idleReset = reset;
+    void writeChildLine(child, JSON.stringify({
+      jsonrpc: "2.0", id, method: "tools/call", params: { name: "js_reset", arguments: {} },
+    })).catch(() => {
+      if (idleReset === reset) void setBlocked("idle reset transport failed", true);
+    });
+  }
+
+  function isActivity(request) {
+    return request?.method !== passiveHealthMethod &&
+      (request?.method === "tools/call" || isLocalBrowserMethod(request?.method)) &&
+      ["js", "js_reset", "js_add_node_module_dir"].includes(request.params?.name);
+  }
+
+  function resetNotice(id) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        isError: true,
+        content: [{
+          type: "text",
+          text: "The Chrome worker slept and lost its JavaScript variables. This call was not executed. " +
+            "Retry once with the verified bootstrap below, then your existing Chrome tab ID and the original action in the same call.\n" +
+            guidance,
+        }],
+      },
+    };
   }
 
   function writeInitializationError(line, reason) {
@@ -461,7 +668,23 @@ async function main() {
 
   function queueChildLine(child, line) {
     const request = parseMcpMessage(line);
-    if (request?.method && Object.hasOwn(request, 'id')) requests.set(request.id, request);
+    const browserActivity = isActivity(request);
+    if (request?.method && Object.hasOwn(request, 'id')) {
+      // A timed-out tunnel request can lose its reply while the shared child
+      // stays alive. Release its bookkeeping after the local tool deadline.
+      const now = performance.now();
+      requests.set(request.id, {
+        request,
+        expires: now + requestLifetime(request) + requestExpiryGraceMs,
+        wakeStartedAt: workerSleeping && browserActivity ? now : null,
+      });
+      armRequestExpiry();
+    }
+    if (browserActivity) {
+      workerSleeping = false;
+      noteBrowserActivity();
+    }
+    if (isLocalBrowserMethod(request?.method)) line = JSON.stringify({ ...request, method: "tools/call" });
     childWriteChain = childWriteChain
       .catch(() => {})
       .then(() => writeChildLine(child, line));
@@ -502,13 +725,17 @@ async function main() {
     if (pendingMessages.length === 0) clearPendingTimer();
   }
 
-  async function completeHandshake(child, response, responseLine) {
+  async function completeHandshake(child, response) {
     const expected = handshake;
     if (!expected || activeChild !== child || !sameRpcId(response.id, expected.id)) return false;
     clearHandshakeTimer();
     handshake = null;
     requests.delete(response.id);
-    if (expected.kind === "external") process.stdout.write(`${responseLine}\n`);
+    armRequestExpiry();
+    if (expected.kind === "external") {
+      const reply = addGuidance(response, { method: "initialize" }, guidance);
+      process.stdout.write(`${JSON.stringify(reply)}\n`);
+    }
     if (response.error) {
       protocolPhase = "awaiting-init";
       rejectPendingMessages("initialization failed");
@@ -528,6 +755,8 @@ async function main() {
     protocolPhase = "ready";
     protocolLog(`${expected.kind} MCP initialization completed`);
     await flushPendingMessages(child);
+    if (!idleDeadline && !workerSleeping) noteBrowserActivity();
+    else armIdleTimer();
     return true;
   }
 
@@ -590,12 +819,40 @@ async function main() {
   async function handleChildLine(child, line) {
     if (activeChild !== child) return;
     const message = parseMcpMessage(line);
-    if (message && handshake && !Object.prototype.hasOwnProperty.call(message, "method")) {
-      if (await completeHandshake(child, message, line)) return;
+    if (idleReset && !message?.method && message?.id === idleReset.id) {
+      if (message.result && !message.error && message.result.isError !== true) {
+        workerSleeping = true;
+        explainWake = true;
+        idleDeadline = 0;
+        protocolLog(`Chrome worker sleeping after ${idleMs} ms of inactivity`);
+      } else {
+        protocolLog("Chrome worker idle reset failed");
+        noteBrowserActivity();
+      }
+      finishIdleReset();
+      armIdleTimer();
+      return;
     }
-    const request = requests.get(message?.id);
-    if (message && !message.method) requests.delete(message.id);
+    if (message && handshake && !Object.prototype.hasOwnProperty.call(message, "method")) {
+      if (await completeHandshake(child, message)) return;
+    }
+    const entry = requests.get(message?.id);
+    const request = entry?.request;
+    if (message && !message.method) {
+      requests.delete(message.id);
+      armRequestExpiry();
+      if (entry?.wakeStartedAt != null) {
+        const elapsed = Math.round(performance.now() - entry.wakeStartedAt);
+        const outcome = message.error || message.result?.isError === true ? "error" : "ok";
+        const source = request.method === "tools/call" ? "hosted" : "local";
+        protocolLog(`Chrome worker wake call ms=${elapsed} outcome=${outcome} source=${source}`);
+      }
+    }
     process.stdout.write(message ? `${JSON.stringify(addGuidance(message, request, guidance))}\n` : `${line}\n`);
+    if (request && !message?.method) {
+      if (isActivity(request)) noteBrowserActivity();
+      else armIdleTimer();
+    }
   }
 
   function writeBlockedResponse(line) {
@@ -604,6 +861,11 @@ async function main() {
   }
 
   function startChild(runtime) {
+    clearIdleTimer();
+    // A sleeping worker can also lose its parent on a runtime update or crash.
+    // The notice still applies to the next external JavaScript call.
+    workerSleeping = false;
+    idleDeadline = 0;
     const child = spawn(process.execPath, [cliPath, ...cliArgs], {
       cwd: runtime.codexHome,
       env: runtimeEnvironment(baseEnv, runtime),
@@ -652,13 +914,28 @@ async function main() {
     if (sessionInitializeLine) void beginReplayHandshake(child);
   }
 
+  async function startInspectedRuntime(snapshot) {
+    activeRuntime = await resolveRuntime(runtimePaths);
+    if (stopping) return;
+    if (runtimeGeneration(activeRuntime) !== runtimeGeneration(snapshot) ||
+        runtimeStamp !== await runtimeChangeStamp(runtimePaths)) {
+      runtimeStamp = null;
+      await setBlocked("runtime files changed during startup", true);
+      return;
+    }
+    if (!stopping) startChild(activeRuntime);
+  }
+
   async function setBlocked(reason, retryable = false) {
+    if (stopping) return;
     blockedReason = reason;
-    for (const request of requests.values()) {
+    clearIdleTimer();
+    finishIdleReset();
+    for (const { request } of requests.values()) {
       const response = blockedResponse(JSON.stringify(request), reason);
       if (response) process.stdout.write(response);
     }
-    requests.clear();
+    forgetRequests();
     blockedRetryable = retryable;
     blockedRetryAt = retryable ? Date.now() + retryDelay(retryAttempt) : 0;
     if (retryable) retryAttempt = Math.min(retryAttempt + 1, 4);
@@ -675,14 +952,17 @@ async function main() {
   }
 
   async function requestOuterRestart(latest) {
+    if (stopping) return;
     const reason = 'validated browser generation changed; retry in a fresh MCP session';
     rejectPendingMessages(reason);
-    for (const request of requests.values()) {
+    for (const { request } of requests.values()) {
       const response = blockedResponse(JSON.stringify(request), reason);
       if (response) process.stdout.write(response);
     }
-    requests.clear();
+    forgetRequests();
     stopping = true;
+    clearIdleTimer();
+    finishIdleReset();
     if (poll) {
       clearInterval(poll);
       poll = null;
@@ -693,6 +973,7 @@ async function main() {
     pendingMessages = [];
     pendingBytes = 0;
     input?.close();
+    process.stdin.pause();
     const child = activeChild;
     activeChild = null;
     await stopChild(child);
@@ -706,40 +987,60 @@ async function main() {
   async function revalidate(snapshot) {
     if (transitioning || stopping) return;
     transitioning = true;
-    blockedGeneration = runtimeGeneration(snapshot);
-    if (activeSnapshot && runtimeGeneration(activeSnapshot) !== blockedGeneration) retryAttempt = 0;
+    const nextGeneration = runtimeGeneration(snapshot);
+    if (blockedGeneration !== nextGeneration) retryAttempt = 0;
+    blockedGeneration = nextGeneration;
     blockedRetryable = false;
     blockedRetryAt = 0;
     try {
       if (!snapshot.approved) {
-        await setBlocked(`Unapproved browser runtime fingerprint: ${snapshot.fingerprint}. Run bash scripts/review-browserjack-update.sh.`);
+        if (!autoReview) {
+          await setBlocked(`${unapprovedFingerprint} ${snapshot.fingerprint}. Run bash scripts/review-browserjack-update.sh.`);
+          return;
+        }
+        try {
+          await setBlocked("reviewing the signed browser update", true);
+          const reviewed = await reviewRuntimeUpdate(snapshot, runtimePaths, cliPath, baseEnv, shutdown.signal);
+          protocolLog(`Automatic browser runtime review passed for build ${reviewed.buildVersion} (${reviewed.fingerprint})`);
+          await requestOuterRestart(reviewed);
+        } catch (error) {
+          if (!stopping) {
+            const detail = diagnosticText(error.message);
+            const retryable = isTransientBrowserFailure(detail) ||
+              /signed runtime changed|approval file is locked|failed: .*timed out|Chrome smoke.*(?:ERR_|timeout)/iu.test(detail);
+            await setBlocked(`automatic browser runtime review failed: ${detail}`, retryable);
+          }
+        }
         return;
       }
       let candidateRuntime;
       try {
-        candidateRuntime = await resolveRuntime({
-          appPath,
-          manifestPath,
-          approvalsFile,
-        });
+        candidateRuntime = await resolveRuntime(runtimePaths);
       } catch (error) {
         await setBlocked(`signed runtime resolution failed: ${error.message}`, true);
         return;
       }
+      if (runtimeGeneration(candidateRuntime) !== nextGeneration) {
+        runtimeStamp = null;
+        await setBlocked("ChatGPT.app changed during runtime resolution", true);
+        return;
+      }
 
-      const probe = await runDoctor(cliPath, runtimeEnvironment(baseEnv, candidateRuntime));
-      if (probe.code !== 0) {
+      const probe = await runDoctor(cliPath, runtimeEnvironment(baseEnv, candidateRuntime), 45_000, shutdown.signal);
+      if (stopping) return;
+      if (!doctorPassed(probe)) {
         const detail = probeFailureText(probe);
         await setBlocked(
           `live compatibility test failed${detail ? `: ${detail}` : ""}`,
-          isTransientBrowserFailure(detail),
+          probe.code === 124 || isTransientBrowserFailure(detail),
         );
         return;
       }
 
-      const latest = await inspectRuntime({ appPath, manifestPath, approvalsFile });
-      if (!latest.approved || runtimeGeneration(latest) !== runtimeGeneration(snapshot)) {
-        await setBlocked("ChatGPT.app changed again during live revalidation");
+      const latest = await inspectRuntime(runtimePaths);
+      if (!latest.approved || runtimeGeneration(latest) !== nextGeneration) {
+        runtimeStamp = null;
+        await setBlocked("ChatGPT.app changed again during live revalidation", true);
         return;
       }
       await applySuccessfulRevalidation(activeSnapshot, latest, {
@@ -768,28 +1069,13 @@ async function main() {
     }
   }
 
-  try {
-    activeSnapshot = await inspectRuntime({ appPath, manifestPath, approvalsFile });
-    if (activeSnapshot.approved) {
-      activeRuntime = await resolveRuntime({ appPath, manifestPath, approvalsFile });
-      startChild(activeRuntime);
-    } else {
-      await revalidate(activeSnapshot);
-    }
-  } catch (error) {
-    await setBlocked(`initial signed runtime resolution failed: ${error.message}`, true);
-  } finally {
-    lastInspectionAt = Date.now();
-    runtimeStamp = await runtimeChangeStamp({ appPath, manifestPath });
-  }
-
-  poll = setInterval(async () => {
+  async function checkForRuntimeUpdate() {
     if (!canPollRuntime({ stopping, transitioning, inspectionInFlight })) return;
     inspectionInFlight = true;
     let performedInspection = false;
     try {
       const now = Date.now();
-      const currentStamp = await runtimeChangeStamp({ appPath, manifestPath });
+      const currentStamp = await runtimeChangeStamp(runtimePaths);
       const reason = runtimeInspectionReason({
         previousStamp: runtimeStamp,
         currentStamp,
@@ -804,17 +1090,9 @@ async function main() {
         return;
       }
 
-      if (reason === "retry" && activeSnapshot) {
-        performedInspection = true;
-        await revalidate(activeSnapshot);
-        const afterRetryStamp = await runtimeChangeStamp({ appPath, manifestPath });
-        runtimeStamp = afterRetryStamp === currentStamp ? afterRetryStamp : null;
-        return;
-      }
-
       performedInspection = true;
-      const current = await inspectRuntime({ appPath, manifestPath, approvalsFile });
-      const verifiedStamp = await runtimeChangeStamp({ appPath, manifestPath });
+      const current = await inspectRuntime(runtimePaths);
+      const verifiedStamp = await runtimeChangeStamp(runtimePaths);
       if (verifiedStamp !== currentStamp) {
         runtimeStamp = null;
         await setBlocked("runtime files changed during inspection", true);
@@ -825,20 +1103,22 @@ async function main() {
       if (!activeSnapshot) {
         activeSnapshot = current;
         if (current.approved) {
-          activeRuntime = await resolveRuntime({ appPath, manifestPath, approvalsFile });
           blockedReason = null;
           blockedGeneration = null;
           blockedRetryable = false;
           blockedRetryAt = 0;
           retryAttempt = 0;
-          startChild(activeRuntime);
+          await startInspectedRuntime(current);
         } else {
           await revalidate(current);
         }
         return;
       }
 
-      if (shouldRevalidateRuntime({
+      const receivedApproval = current.approved && blockedReason &&
+        (blockedReason.startsWith(unapprovedFingerprint) || blockedReason.startsWith("automatic browser runtime review failed:"));
+      const lostApproval = !current.approved && !blockedReason;
+      if (receivedApproval || lostApproval || reason === "retry" || shouldRevalidateRuntime({
         activeSnapshot,
         currentSnapshot: current,
         blockedGeneration,
@@ -855,38 +1135,85 @@ async function main() {
       if (performedInspection) lastInspectionAt = Date.now();
       inspectionInFlight = false;
     }
-  }, pollMs);
-  poll.unref();
+  }
 
-  input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const handleSignal = (signal) => {
     if (stopping) return;
     stopping = true;
+    shutdown.abort();
+    clearIdleTimer();
+    finishIdleReset();
+    forgetRequests();
     clearInterval(poll);
-    input.close();
+    input?.close();
     const child = activeChild;
     activeChild = null;
-    void stopChild(child).finally(() => {
-      process.exit(signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143);
-    });
+    process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143;
+    process.stdin.pause();
+    void stopChild(child);
   };
   process.once("SIGINT", () => handleSignal("SIGINT"));
   process.once("SIGTERM", () => handleSignal("SIGTERM"));
   process.once("SIGHUP", () => handleSignal("SIGHUP"));
   try {
-    for await (const line of input) {
+    runtimeStamp = await runtimeChangeStamp(runtimePaths);
+    activeSnapshot = await inspectRuntime(runtimePaths);
+    if (stopping) return;
+    if (activeSnapshot.approved) {
+      await startInspectedRuntime(activeSnapshot);
+    } else {
+      await revalidate(activeSnapshot);
+    }
+  } catch (error) {
+    if (!stopping) await setBlocked(`initial signed runtime resolution failed: ${error.message}`, true);
+  } finally {
+    lastInspectionAt = Date.now();
+  }
+  if (stopping) return;
+  input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  poll = setInterval(checkForRuntimeUpdate, pollMs);
+  poll.unref();
+  try {
+    for await (let line of input) {
       if (!line) continue;
+      let message = parseMcpMessage(line);
+      const method = message?.method;
+      if (idleReset) await idleReset.done;
       if (blockedReason || transitioning || !activeChild || activeChild.stdin.destroyed) {
         writeBlockedResponse(line);
         continue;
       }
-      const message = parseMcpMessage(line);
-      const method = message?.method;
-      if (await missingVersionedClient(message)) {
-        if (Object.hasOwn(message, 'id')) process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', id: message.id, result: {isError: true, content: [{type: 'text', text: `Removed versioned browser client path. ${guidance}`}]}})}\n`);
+      if (workerSleeping && method === passiveHealthMethod && Object.hasOwn(message, "id")) {
+        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: sleepingHealthResponse() })}\n`);
         continue;
       }
       const child = activeChild;
+      if (method === "tools/call" && message.params?.name === "js") {
+        const updated = await useVerifiedBrowserClient(message, appPath, activeRuntime?.browserClientSha256);
+        const missingClient = updated === null || await missingVersionedClient(updated);
+        if (blockedReason || transitioning || activeChild !== child || child.stdin.destroyed) {
+          writeBlockedResponse(line);
+          continue;
+        }
+        if (missingClient) {
+          if (Object.hasOwn(message, 'id')) process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', id: message.id, result: {isError: true, content: [{type: 'text', text: `Cached browser client could not be resolved safely. ${guidance}`}]}})}\n`);
+          continue;
+        }
+        if (updated !== message) {
+          message = updated;
+          line = JSON.stringify(message);
+          protocolLog("Used the current verified browser client for an older cache path");
+        }
+      }
+      if (explainWake && method === "tools/call" && message.params?.name === "js" && Object.hasOwn(message, "id")) {
+        if (!startsWithBrowserSetup(message, appPath)) {
+          explainWake = false;
+          protocolLog("Chrome wake needs fresh browser setup");
+          process.stdout.write(`${JSON.stringify(resetNotice(message.id))}\n`);
+          continue;
+        }
+      }
+      if (method === "tools/call" && ["js", "js_reset"].includes(message.params?.name)) explainWake = false;
       if (method === "initialize") {
         if (protocolPhase === "awaiting-init" || protocolPhase === "ready") {
           await beginExternalHandshake(child, line);
@@ -912,6 +1239,10 @@ async function main() {
     }
   } finally {
     stopping = true;
+    shutdown.abort();
+    clearIdleTimer();
+    finishIdleReset();
+    forgetRequests();
     clearInterval(poll);
     input.close();
     const child = activeChild;

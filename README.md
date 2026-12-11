@@ -25,7 +25,7 @@ The bridge is deliberately fail-closed to an exact browser-runtime fingerprint r
 
 The desktop's v2 runtime catalogue can contain only historical app registrations after an update. The bridge never uses those older executable paths. It resolves the current signed app directly in that case, with the same signature, fingerprint, native-host byte-identity, extension-origin, and containment checks. A registration for the current app remains authoritative: invalid identities, protocols, or duplicate current entries still fail closed. The bridge does not rewrite OpenAI's registries or Chrome's registration.
 
-When the browser fingerprint is already approved, a new app version/build is tested once by the local BrowserJack runtime and cached as an exact per-build result. A new fingerprint requires explicit review, including a live doctor check and a Chrome smoke test. Identity, signature, byte-identity, and containment mismatches always fail closed.
+When the browser fingerprint is already approved, a new app version/build is tested once by the local BrowserJack runtime and cached as an exact per-build result. A new fingerprint requires a live doctor check and a real Chrome smoke test. Local Chrome can run that review automatically after the Mac owner opts in. Identity, signature, byte-identity, and containment mismatches always fail closed.
 
 The Local Chrome supervisor watches the signed app generation. After a compatible update, it revalidates the new generation and exits instead of swapping BrowserJack under the existing process-affine stdio connection. `tunnel-client` then shuts down, and the launchd `KeepAlive` service starts a fresh tunnel-client process, supervisor, BrowserJack child, and MCP session. An unapproved or incompatible generation remains fail-closed in the existing supervisor with explicit unavailable errors, without repeatedly exiting into a launchd restart loop.
 
@@ -33,7 +33,7 @@ BrowserJack 0.3.0 does not understand the current OpenAI desktop layout/signing 
 
 ## Requirements
 
-Successful `js_reset` responses and the live `js` tool description include the current signed-app bootstrap URL. Literal dynamic imports of removed versioned browser clients are rejected with current guidance before execution; calls are never rewritten or replayed. Computed import expressions are left to the runtime.
+Successful `js_reset` responses and the live `js` tool description include the current signed-app bootstrap URL. If ChatGPT cached a versioned path in the current user's OpenAI Chrome plugin cache, the bridge can replace a leading literal import with the current signed client before execution. The replacement must match the serving runtime's verified hash. The rest of the request runs once. Update recovery can therefore reuse the existing tool list.
 
 `BRIDGE_LOCAL_READY=1` covers startup and backend discovery only. Page-operation acceptance requires `node scripts/browserjack-mcp-smoke.mjs`; failures include the exact smoke stage.
 
@@ -90,7 +90,9 @@ It does not modify `ChatGPT.app`, Chrome, the OpenAI Chrome extension, or your b
 
 ### Review a real browser-runtime change
 
-Run the review when a desktop update changes the browser-runtime fingerprint.
+For an unattended review, set `BROWSERJACK_AUTO_REVIEW_SIGNED_UPDATES=true` in the Local Chrome LaunchAgent environment. The service installer accepts and saves this opt-in. The existing supervisor reviews changed fingerprints, so an additional background job is unnecessary. It verifies the Apple-issued OpenAI signature and signed browser assets, checks the Chrome extension registration, and opens and closes one disposable Example Domain tab. Local Chrome resumes after the test passes and the fingerprint is saved.
+
+For a manual review of changed component hashes, use:
 
 ```bash
 bash scripts/review-browserjack-update.sh
@@ -98,7 +100,7 @@ bash scripts/review-browserjack-update.sh
 
 The command verifies the fixed identities, shows only non-secret hashes, stages the candidate for the live doctor and direct Chrome smoke test, and writes the exact approved fingerprint to a private mode-`600` file only after both checks pass. If bootstrap reports an unapproved fingerprint, complete this review and rerun bootstrap. After the review restarts the service, make a Local Chrome call in ChatGPT before checking `bash scripts/status.sh`. A failed review restores the earlier local compatibility state and leaves Local Chrome stopped.
 
-Local approvals are stored outside the repository at `~/.config/chatgpt-browser-bridge/browser-runtime-approvals.json`. App version/build changes with an already approved fingerprint need no command or repository edit; BrowserJack self-tests each new build once.
+Local approvals are stored outside the repository at `~/.config/chatgpt-browser-bridge/browser-runtime-approvals.json`. App version/build changes with an already approved fingerprint need no command or repository edit. BrowserJack self-tests each new build once. With automatic review enabled, it also handles new fingerprints that pass the same signed-runtime and browser tests. Temporary browser connection failures are retried with backoff. Review failures are reported in the Local Chrome service log.
 The prepared adapter and bridge-owned BrowserJack verified-build cache live under `${CODEX_HOME:-$HOME/.codex}/chatgpt-browser-bridge/browserjack` because the OpenAI Browser sandbox allows writes under `CODEX_HOME`. Launchd logs and unrelated outer state remain unchanged.
 
 ## 3. Connect the tunnel
@@ -134,6 +136,8 @@ Use `bash scripts/service.sh status` or `bash scripts/status.sh` after the hoste
 The service runs the checked-in `tunnel-client-current.sh` launcher. It requires tunnel-client `0.0.14` and enables `MCP_STDIO_SEND_INITIALIZED_NOTIFICATION=true`, the upstream opt-in that completes a hosted stdio initialization when ChatGPT omits `notifications/initialized` and suppresses a later duplicate.
 
 The installer runs the selected `node` to verify it starts and is version 22 or newer. If the Node on `PATH` is broken, it checks installed Homebrew `node@24` and `node@22` executables, then pins the working Node directory in both launchd jobs. If none work, repair Node or install `node@24`/`node@22` before reinstalling. A valid `LOCAL_CHROME_SERVICE_PATH` override remains preferred.
+
+The idle timer is off by default. If you opt in by setting `BROWSERJACK_IDLE_TIMEOUT_MS` in the LaunchAgent, the supervisor resets the worker's JavaScript state after that interval. Chrome tabs stay open and ChatGPT can reconnect by tab ID. The health watcher leaves intentionally sleeping workers asleep. A live status check can wake them.
 
 Do not run `connect-tunnel.sh` after persistence is installed. launchd must be the only owner of the tunnel process; use the service commands below instead. If you used a custom `TUNNEL_ALIAS`, `TUNNEL_CLIENT_PROFILE_DIR`, or `CONTROL_PLANE_RUNTIME_API_KEY_FILE`, pass the same override when installing or operating the service.
 

@@ -7,7 +7,7 @@ Read `README.md` and `SECURITY.md` before changing this repository.
 1. Keep the architecture narrow: ChatGPT -> OpenAI Secure MCP Tunnel -> local `tunnel-client` -> BrowserJack -> the existing OpenAI browser runtime -> the user's existing Chrome.
 2. Do not add a public inbound port, reverse proxy, hosted browser, or extra browser extension unless the user explicitly changes the architecture.
 3. Never commit API keys, cookies, browser profiles, tunnel support bundles, logs, machine authentication state, or concrete user tunnel IDs.
-4. Keep compatibility checks fail-closed. A new app version/build may self-test automatically only when its approved browser-runtime fingerprint and fixed identities match. Unknown hashes, native hosts, or extension identities must fail until explicitly reviewed.
+4. Keep compatibility checks fail-closed. A changed runtime fingerprint may be reviewed automatically only with the local owner's opt-in, pinned OpenAI Developer ID and extension identities, sealed browser components, matching native hosts, a passing live doctor, and a passing Chrome smoke test before approval is recorded. Any identity change needs explicit review.
 5. Browser-runtime trust is centralized in `scripts/browserjack-trust.json`. Change its identities, hashes, pinned BrowserJack commit, or adapter ID only from concrete local evidence; never add version/build gates back to the launchers.
 6. Do not modify or redistribute OpenAI binaries, the ChatGPT/Codex app bundle, Chrome, its profile, or the OpenAI Chrome extension.
 7. Prefer checked-in scripts over ad-hoc command sequences.
