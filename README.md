@@ -196,6 +196,8 @@ bash scripts/service-check.sh status
 
 These run the same checks as temporary, one-shot launchd jobs with the existing service's environment. Codex shells can inherit chat-scoped browser-access settings; passing those into a standalone diagnostic produces a misleading `native pipe closed before response` (`untrusted-process-ancestry`) error. The service check does not copy or replay those settings, disable peer authorization, or change the main service configuration. It prints only check/readiness fields and removes its private temporary output and job afterward. `status` still requires an initialized hosted ChatGPT session for full readiness.
 
+For interactive fingerprint review from a chat-scoped terminal, use `bash scripts/review-browserjack-update.sh --launchd /absolute/installed/checkout`. The command checks the installed LaunchAgent's launcher path before pausing it. Only the doctor and smoke jobs receive the temporary fingerprint approval. Both checks must pass before the fingerprint is saved.
+
 This also fails closed unless tunnel-client is exactly `0.0.14` and reports the initialized-notification compatibility mode enabled.
 
 Run the direct MCP/Chrome smoke test:
@@ -285,6 +287,16 @@ starts a second BrowserJack process. A separate private Unix socket provides onl
 strictly typed operations: `tabs_list`, `read`, and `navigate` (new tab only).
 There is **no** generic JS, CDP, shell, cookie, password, or raw MCP operation endpoint.
 
+The default hosted mode still needs the normal hosted MCP initialization described
+above. The separate experimental DevKit-owned mode below initializes its own child
+session. Neither mode borrows another session's metadata.
+
+Actions use a 3.5-second total deadline, including queue time. The bridge drops queued work after a detected disconnect or expired deadline. An already dispatched browser write can finish after its caller times out. The receipt then reports an unknown outcome. The bridge retains up to 100 write request IDs per process and never repeats a cached write.
+
+Tab listing uses fresh user-tab observations and filters them locally to granted
+origins. A read claims only the exact selected, matching user tab. The browser
+binding stays fixed; an ambiguous browser choice fails until the user resolves it.
+
 This integration is disabled by default. To allow the socket when installing the
 per-user LaunchAgent, explicitly run from this checkout:
 
@@ -303,17 +315,74 @@ DevKit's own Mac agent requires a separate local flag and **per-origin grants**:
 DEVKIT_LOCAL_CHROME_ENABLED=true devkit run
 devkit chrome allow https://example.com read
 devkit chrome allow https://example.com navigate
+devkit chrome allow https://example.com interact
 devkit chrome grants
 devkit chrome revoke https://example.com
 ```
 
-Grants live only in the running DevKit Agent, expire after 15 minutes, and are cleared
-on disconnect or restart. `read` allows listing tabs on that origin and reading
-a bounded page snapshot from a selected matching tab. `navigate` opens a new tab,
-never changes an existing tab, and never automatically submits forms. URLs must
-use public HTTPS and cannot contain credentials, query parameters, or fragments.
+Grants live only in the running DevKit Agent, expire after 15 minutes, and clear
+on disconnect or restart. `read` allows listing and reading on that origin.
+`navigate` opens a new tab. `interact` allows entering ordinary text and clicking
+a native checkbox by exact visible label. Read the target tab before interacting.
+Navigation URLs use public HTTPS without credentials, query parameters or fragments.
+Writes use a fresh request ID. Inspect the current tab after an unknown outcome.
 
 **Release gate:** this is a private technical prototype requiring review of the exact
 browser control surface, threat model and signed runtime compatibility before public
 DevKit distribution. The public DevKit Code app and normal bridge remain independent
 and unchanged. See the DevKit repository issue #23.
+
+### Experimental DevKit-owned session
+
+An explicit service mode lets DevKit own the existing tunnel-launched BrowserJack
+child. It sends ordinary MCP `initialize`, `notifications/initialized` and
+`tools/list`, then checks the one observed Chrome backend. The browser context is
+pinned for subsequent private-socket actions. It does not start another runtime,
+add a browser profile, or require selecting the separate Local Chrome ChatGPT app.
+The installed bridge, signed ChatGPT browser client, Chrome extension and existing
+OpenAI tunnel service remain dependencies.
+
+The mode reserves the child for DevKit. Hosted Local Chrome requests are rejected
+and never forwarded to it; only the existing bounded health/action sockets can
+reach that child. Startup fails when another wrapper owns the session or an
+existing bridge socket is live. The original fingerprint launcher, supervisor,
+native authorization and per-origin DevKit grants still apply.
+
+After applying and validating this candidate on the intended Mac, the explicit
+mode selection is:
+
+```sh
+BROWSERJACK_DEVKIT_ACTIONS_ENABLED=true \
+BROWSERJACK_DEVKIT_SESSION_OWNER=devkit \
+bash scripts/service.sh install
+```
+
+The existing installer stops the prior service before starting its replacement.
+DevKit mode waits for the tunnel-launched child to prove it owns the native
+Chrome session and that the private action socket accepts connections.
+Do not launch a second daemon. Switching back uses the same command with
+`BROWSERJACK_DEVKIT_SESSION_OWNER=hosted`. The installed plist remembers the mode.
+No session IDs, authentication metadata or credentials are copied from ChatGPT.
+
+Pure lifecycle and ownership tests cover initialization, failure handling,
+exclusive ownership, context selection and metadata isolation. They do not prove
+Mac startup, native authorization, a real page action, or ChatGPT integration.
+Synthetic wrapper fixtures cover handshake order, socket readiness gating,
+hosted input rejection, private output isolation and shutdown with an unfinished
+health connection. Their fake MCP child performs no real browser operation.
+In a live macOS check on Node 24, the managed tunnel and its DevKit-owned child
+started cold, passed strict service readiness, and read a public test tab opened
+through regular Chrome. The local DevKit agent denied the next read after the
+origin grant was revoked. The reviewer’s graphical session and ChatGPT cases
+are required before public release. A denied native or host action remains a
+denial.
+
+Run the existing native checks from a normal Mac Terminal with `node scripts/devkit-native-check.mjs`. It runs doctor and smoke from this candidate checkout, then checks the installed service using this checkout by default. When the service was installed from a different checkout, select that known checkout explicitly:
+
+```sh
+node scripts/devkit-native-check.mjs --installed-service-root /absolute/path/to/installed/checkout
+```
+
+Only status runs from the selected installed checkout. Its existing launcher-path and readiness checks remain unchanged; no checkout is inferred from configuration or substituted after a failure. The receipt records each check's root and scope, reports candidate doctor/smoke separately from installed-service status, and records whether the two roots match. Passing status for a different checkout does not show that the candidate is installed or that DevKit-owned actions work.
+
+Checks stop on the first failure and return a nonzero exit code. Every run saves a new private `output/devkit-native-check-<timestamp>-<id>.json` receipt; the original `output/devkit-native-check.json` and earlier receipts are preserved. Only fixed readiness fields and safe failure codes are saved or printed. The checker does not install or reconfigure the service. Passing prerequisites or fixture tests is not full candidate integration acceptance.

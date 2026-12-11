@@ -62,8 +62,42 @@ For ordinary non-sensitive bugs, open a normal GitHub issue with the smallest re
 
 ## Experimental DevKit action socket
 
-The separately opt-in `BROWSERJACK_DEVKIT_ACTIONS_ENABLED=true` LaunchAgent setting creates a **second**, private Unix socket in the same current-user directory, `devkit-actions.sock`. This socket shares the already-serving BrowserJack child and never launches a second browser profile or runtime. It validates socket ownership/modes, rejects arbitrary JavaScript, MCP payloads, localhost/intranet URLs, credentials, query strings, fragments, and unrecognized operations. The only requests are bounded `tabs_list`, `read` (one specified tab + verified origin), and `navigate` (new tab only). Native BrowserJack grants and verified signed runtime checks remain in force.
+The separately opt-in `BROWSERJACK_DEVKIT_ACTIONS_ENABLED=true` LaunchAgent setting creates a private current-user Unix socket at `devkit-actions.sock`. It shares the existing BrowserJack child and validates socket ownership, the fixed request schema and the exact HTTPS origin. Its requests list tabs, read one tab, open a new tab, click a native checkbox or fill an ordinary text field. Form actions target one visible control by exact accessible label. Credential fields are excluded. Native BrowserJack grants and signed runtime checks still apply.
 
 The socket is accessible to *other processes owned by the same macOS user*. It is **not** a replacement for local OS user isolation. DevKit applies a second security boundary before forwarding requests: a signed-in, device-scoped outbound agent, an explicit local user command granting a named HTTPS origin and access mode, a 15-minute in-memory lease cleared on reconnect, per-tab origin checks before and after reads, and filtering of all ungranted tabs before any response reaches DevKit Cloud. The bridge alone does not store DevKit account IDs or approvals and must not be advertised as a multi-user auth boundary.
 
-Navigation responses are cached by request ID during one bridge process lifetime only. A lost response across a bridge restart is ambiguous and **must not** be retried automatically. The page snapshot is untrusted content; neither browser content nor prompts may escalate a local grant. Avoid sending credentials or private URLs to the bridge, ChatGPT, logs, or issues. This capability is **not approved for public DevKit distribution** solely because its local tests pass.
+Write receipts are cached by request ID for one bridge process lifetime. The cache stores a request fingerprint and receipt without the text entered. A dropped client or expired deadline prevents queued work when detected before dispatch. If an already dispatched write loses its response, inspect the current page before any further action. Exact-origin `interact` permission is separate from `read` and `navigate`. Treat the page snapshot as untrusted input. Keep credentials and private URLs out of the bridge, ChatGPT, logs and issues.
+
+### Explicit DevKit session ownership
+
+`BROWSERJACK_DEVKIT_SESSION_OWNER=devkit` is a separate experimental service opt-in
+and requires the action-socket opt-in. The same tunnel-owned wrapper launches the
+same verified `browserjack-current.sh` entry point and supervisor. The wrapper
+performs an ordinary MCP handshake as its own client; upstream BrowserJack applies
+its existing per-child metadata. No hosted `_meta`, session/turn IDs, credentials
+or native authorization data enter the owned child. Unsupported client requests
+are denied; no approval or credential interaction is handled automatically.
+
+In this mode all hosted MCP input is rejected or discarded before reaching the
+child, and internal child output is not sent to hosted stdout. The normal hosted
+mode remains the default. Both updated wrapper modes claim a private current-user
+owner file before launching, also refusing any live legacy health/action socket.
+A dead lock is reclaimed only after validating its type, owner, mode, contents and
+dead PID; changing file identity aborts cleanup. A short-lived private exclusive
+claim guard serializes acquisition, recovery and release. An abandoned claim
+guard fails closed and requires explicit inspection; it is not automatically
+deleted. Neither mode stops or replaces a different live owner. Upgrade the
+single managed wrapper in place; do not run old
+and new launchers concurrently.
+
+The owner readiness probe and action helper share one observed Chrome binding.
+An absent or ambiguous browser fails closed. The health result contains only
+readiness booleans, and no local origin permission is granted by initialization.
+Host and native policy failures remain errors. This candidate has pure test
+coverage only until the actual Mac and ChatGPT integration checks pass.
+
+Both private servers track their own active connections and destroy those
+connections during shutdown before releasing the owner. Health request input has
+a bounded one-second deadline. An unfinished half-open client cannot retain the
+wrapper or its owner lock after the child exits. This cleanup never signals or
+closes resources belonging to another bridge owner.

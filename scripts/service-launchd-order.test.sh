@@ -102,7 +102,7 @@ if [[ "${1:-}" == "-p" ]]; then
   exit 0
 fi
 
-if [[ "${2:-}" == "probe" ]]; then
+if [[ "${2:-}" == "probe" || "${2:-}" == "probe-devkit" ]]; then
   if [[ "${FAKE_BROWSER_PROBE_SUCCESS:-true}" == "true" ]]; then
     printf '{"ok":true,"chromeDiscovered":true,"userBindingUsable":true,"tabsApiUsable":true}\n'
     exit 0
@@ -204,4 +204,21 @@ assert_bootstrap_precedes_enable() {
 
 assert_bootstrap_precedes_enable "$MAIN_LABEL"
 assert_bootstrap_precedes_enable "$HEALTH_LABEL"
+# An owner-mode job can be alive before its native session finishes initializing.
+export LOCAL_CHROME_SERVICE_PATH="$FAKE_BIN:$PATH"
+/usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables dict' "$MAIN_PLIST"
+/usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:BROWSERJACK_DEVKIT_SESSION_OWNER string devkit' "$MAIN_PLIST"
+unready_owner="$TEST_ROOT/unready-owner.out"
+if bash "$REPO_ROOT/scripts/service.sh" start >"$unready_owner" 2>&1; then
+  printf 'Unready DevKit owner was reported as started\n' >&2
+  exit 1
+fi
+rg -q 'DevKit Chrome ownership and its private sockets are not ready' "$unready_owner"
+if rg -q '^startup_ready=true$' "$unready_owner"; then exit 1; fi
+export FAKE_BROWSER_PROBE_SUCCESS=true
+ready_owner="$TEST_ROOT/ready-owner.out"
+bash "$REPO_ROOT/scripts/service.sh" start >"$ready_owner"
+rg -q '^browser_readiness=devkit-ready$' "$ready_owner"
+rg -q '^browser_ready=true$' "$ready_owner"
+rg -q 'browserjack-health\.mjs probe-devkit --timeout-ms 1500$' "$NODE_ARGS_LOG"
 printf 'service launchd readiness and bootstrap ordering passed\n'

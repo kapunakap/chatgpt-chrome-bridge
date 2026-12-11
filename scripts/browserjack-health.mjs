@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -191,7 +191,7 @@ export async function probeBrowserJack({
     if (!readiness.chromeDiscovered || !readiness.userBindingUsable || !readiness.tabsApiUsable) {
       throw new Error("BrowserJack health socket returned incomplete readiness");
     }
-    return { ok: true, ...readiness };
+    return { ok: true, ...readiness, ...(value.owner === "devkit" ? { owner: "devkit" } : {}) };
   } catch (error) {
     const detail = diagnosticText(error instanceof Error ? error.message : String(error));
     const failureKind = error?.code === "ENOENT" || error?.code === "ECONNREFUSED"
@@ -212,6 +212,24 @@ export async function probeBrowserJack({
             : "BrowserJack readiness probe failed",
     };
   }
+}
+
+async function devKitActionSocketReachable(path = join(homedir(), ".config/chatgpt-browser-bridge/devkit-actions.sock")) {
+  try {
+    const [parent, socket] = await Promise.all([lstat(dirname(path)), lstat(path)]);
+    const uid = process.getuid();
+    if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0 ||
+        !socket.isSocket() || socket.uid !== uid || (socket.mode & 0o077) !== 0) return false;
+  } catch {
+    return false;
+  }
+  return new Promise(resolve => {
+    const socket = createConnection(path);
+    const finish = ready => { socket.destroy(); resolve(ready); };
+    socket.setTimeout(500, () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.once("connect", () => finish(true));
+  });
 }
 
 function runCommand(command, args, { timeout = 30_000 } = {}) {
@@ -433,8 +451,12 @@ export function parseProbeTimeout(args) {
 
 async function main() {
   const command = process.argv[2] ?? "probe";
-  if (command === "probe") {
-    const result = await probeBrowserJack({ timeout: parseProbeTimeout(process.argv.slice(3)) });
+  if (command === "probe" || command === "probe-devkit") {
+    let result = await probeBrowserJack({ timeout: parseProbeTimeout(process.argv.slice(3)) });
+    if (command === "probe-devkit" && result.ok &&
+        (result.owner !== "devkit" || !await devKitActionSocketReachable())) {
+      result = { ...result, ok: false, error: "DevKit-owned Chrome sockets are unavailable" };
+    }
     outputProbe(result);
     process.exitCode = result.ok ? 0 : 2;
     return;

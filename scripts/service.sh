@@ -24,11 +24,11 @@ TUNNEL_CLIENT_SHIM="$REPO_ROOT/scripts/tunnel-client-current.sh"
 BROWSERJACK_SHIM="${BROWSERJACK_COMMAND:-$REPO_ROOT/scripts/browserjack-discovery-compat.mjs}"
 HEALTH_PROBE="$REPO_ROOT/scripts/browserjack-health.mjs"
 HEALTH_SERVICE="$REPO_ROOT/scripts/health-service.sh"
-# A fresh hosted stdio session buffers non-initialize MCP messages until the
-# hosted client initializes it, so startup gates only the launchd-owned main
-# process. BrowserJack readiness remains a status/watcher concern.
+# Hosted startup waits for launchd while the hosted client initializes MCP.
+# DevKit startup also verifies its native owner and action socket.
 STARTUP_STABILITY_CHECKS=3
 STARTUP_MAX_CHECKS=10
+DEVKIT_STARTUP_MAX_CHECKS=25
 STARTUP_STABILITY_INTERVAL_SECONDS=1
 
 fail() {
@@ -79,6 +79,14 @@ validate_inputs() {
   [[ -x "$TUNNEL_CLIENT_SHIM" ]] || fail "Tunnel-client launcher not found or not executable: $TUNNEL_CLIENT_SHIM"
   [[ -f "$HEALTH_PROBE" ]] || fail "BrowserJack health probe is missing: $HEALTH_PROBE"
   [[ -f "$HEALTH_SERVICE" ]] || fail "Local Chrome health watcher manager is missing: $HEALTH_SERVICE"
+  case "${BROWSERJACK_DEVKIT_SESSION_OWNER:-hosted}" in
+    hosted) ;;
+    devkit)
+      [[ "${BROWSERJACK_DEVKIT_ACTIONS_ENABLED:-false}" == true ]] || fail "DevKit session ownership requires explicit action-socket opt-in."
+      [[ "$BROWSERJACK_SHIM" == "$REPO_ROOT/scripts/browserjack-discovery-compat.mjs" ]] || fail "DevKit ownership requires the checked-in discovery wrapper."
+      ;;
+    *) fail "BROWSERJACK_DEVKIT_SESSION_OWNER must be hosted or devkit." ;;
+  esac
   "$TUNNEL_CLIENT_SHIM" --version >/dev/null
   [[ "$ALIAS" =~ ^[A-Za-z0-9._-]+$ ]] || fail "Invalid tunnel alias: $ALIAS"
   [[ "$LABEL" =~ ^[A-Za-z0-9.-]+$ ]] || fail "Invalid launch-agent label: $LABEL"
@@ -141,48 +149,60 @@ wait_for_runtime_stop() {
 }
 
 print_startup_status() {
+  local owner_mode="$1"
   printf 'launch_agent_loaded=true\n'
   printf 'launch_agent_pid_alive=true\n'
   printf 'launch_agent_owns_process=true\n'
   printf 'runtime_process_owner=launchd\n'
   printf 'process_running=true\n'
-  printf 'browser_readiness=pending-hosted-initialize\n'
-  printf 'tunnel_readiness=pending-hosted-initialize\n'
+  if [[ "$owner_mode" == devkit ]]; then
+    printf 'browser_readiness=devkit-ready\n'
+    printf 'browser_ready=true\n'
+    printf 'tunnel_readiness=pending-managed-tunnel-check\n'
+  else
+    printf 'browser_readiness=pending-hosted-initialize\n'
+    printf 'tunnel_readiness=pending-hosted-initialize\n'
+  fi
   printf 'startup_ready=true\n'
 }
 
 wait_for_launchd_startup() {
-  local consecutive_checks=0
+  local consecutive_checks=0 owner_mode='' max_checks="$STARTUP_MAX_CHECKS"
   local last_check='LaunchAgent has not been checked yet.'
+  owner_mode="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:BROWSERJACK_DEVKIT_SESSION_OWNER' "$PLIST_PATH" 2>/dev/null || true)"
+  if [[ "$owner_mode" == devkit ]]; then max_checks="$DEVKIT_STARTUP_MAX_CHECKS"; fi
 
   printf 'Starting Local Chrome service; waiting for the launchd-owned main service to stabilize (%s consecutive checks, max %s checks)...\n' \
-    "$STARTUP_STABILITY_CHECKS" "$STARTUP_MAX_CHECKS"
-  for ((attempt = 1; attempt <= STARTUP_MAX_CHECKS; attempt++)); do
+    "$STARTUP_STABILITY_CHECKS" "$max_checks"
+  for ((attempt = 1; attempt <= max_checks; attempt++)); do
     if ! service_loaded; then
       last_check='LaunchAgent is not loaded.'
       consecutive_checks=0
     elif ! launchd_process_alive; then
       last_check='LaunchAgent is loaded but its process is not running.'
       consecutive_checks=0
+    elif [[ "$owner_mode" == devkit ]] && ! "$NODE_BIN" "$HEALTH_PROBE" probe-devkit --timeout-ms 1500 >/dev/null 2>&1; then
+      last_check='DevKit Chrome ownership and its private sockets are not ready.'
+      consecutive_checks=0
     else
       consecutive_checks=$((consecutive_checks + 1))
       last_check='LaunchAgent is loaded with an alive running PID.'
       printf '%s Stability check %d/%s passed (%d/%s consecutive).\n' \
-        "$last_check" "$attempt" "$STARTUP_MAX_CHECKS" "$consecutive_checks" "$STARTUP_STABILITY_CHECKS"
+        "$last_check" "$attempt" "$max_checks" "$consecutive_checks" "$STARTUP_STABILITY_CHECKS"
       if (( consecutive_checks >= STARTUP_STABILITY_CHECKS )); then
-        print_startup_status
+        print_startup_status "$owner_mode"
         return 0
       fi
     fi
     if (( consecutive_checks == 0 )); then
       printf 'Stability check %d/%s failed; consecutive counter reset: %s\n' \
-        "$attempt" "$STARTUP_MAX_CHECKS" "$last_check"
+        "$attempt" "$max_checks" "$last_check"
     fi
-    if (( attempt < STARTUP_MAX_CHECKS )); then
+    if (( attempt < max_checks )); then
       sleep "$STARTUP_STABILITY_INTERVAL_SECONDS"
     fi
   done
-  fail "LaunchAgent startup did not stabilize after $STARTUP_MAX_CHECKS checks: $last_check"
+  fail "LaunchAgent startup did not stabilize after $max_checks checks: $last_check"
 }
 
 stop_runtime_if_running() {
@@ -207,7 +227,8 @@ render_plist() {
     "$STDOUT_LOG" \
     "$STDERR_LOG" \
     "${CHATGPT_APP_PATH:-}" \
-    "${BROWSERJACK_DEVKIT_ACTIONS_ENABLED:-false}" <<'PY'
+    "${BROWSERJACK_DEVKIT_ACTIONS_ENABLED:-false}" \
+    "${BROWSERJACK_DEVKIT_SESSION_OWNER:-hosted}" <<'PY'
 import plistlib
 import sys
 
@@ -223,6 +244,7 @@ import sys
     stderr_log,
     chatgpt_app_path,
     devkit_actions_enabled,
+    devkit_session_owner,
 ) = sys.argv[1:]
 
 environment = {
@@ -234,6 +256,8 @@ if chatgpt_app_path:
     environment["CHATGPT_APP_PATH"] = chatgpt_app_path
 if devkit_actions_enabled == "true":
     environment["BROWSERJACK_DEVKIT_ACTIONS_ENABLED"] = "true"
+if devkit_session_owner == "devkit":
+    environment["BROWSERJACK_DEVKIT_SESSION_OWNER"] = "devkit"
 
 value = {
     "Label": label,

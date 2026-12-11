@@ -11,7 +11,7 @@ run_check() {
     doctor) bash "$REPO_ROOT/scripts/browserjack-current.sh" doctor --live --json ;;
     smoke) node "$REPO_ROOT/scripts/browserjack-mcp-smoke.mjs" ;;
     status) bash "$REPO_ROOT/scripts/status.sh" ;;
-    *) printf 'Usage: bash scripts/service-check.sh <doctor|smoke|status>\n' >&2; return 2 ;;
+    *) printf 'Usage: bash scripts/service-check.sh <doctor|smoke|status> [--approval-file PRIVATE_FILE]\n' >&2; return 2 ;;
   esac
 }
 
@@ -26,10 +26,17 @@ fi
 
 action="${1:-}"
 case "$action" in doctor|smoke|status) ;; *) run_check "$action"; exit 2 ;; esac
+staged_approval=''
+if [[ "$#" -eq 3 && "$2" == --approval-file && "$action" != status ]]; then
+  staged_approval="$3"
+  [[ "$staged_approval" == /* ]] || { printf 'service_check_failure_code=invalid_staged_approval\n' >&2; exit 2; }
+elif [[ "$#" -ne 1 ]]; then
+  run_check ''
+fi
 [[ "$(uname -s)" == Darwin ]] || { printf 'This check requires macOS.\n' >&2; exit 1; }
 label="${LOCAL_CHROME_LAUNCH_AGENT_LABEL:-com.kapunakap.chatgpt-chrome-bridge.local-chrome}"
 service_plist="${LOCAL_CHROME_LAUNCH_AGENT_PLIST:-$HOME/Library/LaunchAgents/$label.plist}"
-[[ -f "$service_plist" ]] || { printf 'Local Chrome service is not installed.\n' >&2; exit 1; }
+[[ -f "$service_plist" ]] || { printf 'service_check_failure_code=service_not_installed\n' >&2; exit 1; }
 umask 077
 check_root="$(mktemp -d "${TMPDIR:-/tmp}/local-chrome-service-check.XXXXXX")"
 check_label="$label.check.$$"
@@ -40,22 +47,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$service_plist" "$check_root" "$check_label" "$REPO_ROOT" "$action" <<'PY'
-import pathlib, plistlib, sys
-source, root, label, repo, action = sys.argv[1:]
+python3 - "$service_plist" "$check_root" "$check_label" "$REPO_ROOT" "$action" "$staged_approval" <<'PY'
+import os, pathlib, plistlib, stat, sys
+source, root, label, repo, action, staged = sys.argv[1:]
 with open(source, 'rb') as f:
     service = plistlib.load(f)
+environment = dict(service.get('EnvironmentVariables', {}))
+if staged:
+    path = pathlib.Path(staged)
+    try:
+        file_info, parent_info = path.lstat(), path.parent.lstat()
+        private = lambda info: info.st_uid == os.getuid() and not info.st_mode & 0o077
+        if not (stat.S_ISREG(file_info.st_mode) and stat.S_ISDIR(parent_info.st_mode)
+                and private(file_info) and private(parent_info)):
+            raise ValueError('Invalid staged approval')
+    except (OSError, ValueError):
+        raise SystemExit('service_check_failure_code=invalid_staged_approval')
+    environment['BROWSERJACK_APPROVAL_FILE'] = staged
 job = {
     'Label': label,
     'ProgramArguments': ['/bin/bash', repo + '/scripts/service-check.sh', '--worker', action, root],
-    'EnvironmentVariables': service.get('EnvironmentVariables', {}),
+    'EnvironmentVariables': environment,
     'WorkingDirectory': repo, 'RunAtLoad': True, 'KeepAlive': False, 'Umask': 0o077,
     'StandardOutPath': root + '/worker.stdout', 'StandardErrorPath': root + '/worker.stderr',
 }
 with open(pathlib.Path(root) / 'check.plist', 'wb') as f:
     plistlib.dump(job, f)
 PY
-launchctl bootstrap "$domain" "$check_root/check.plist"
+if ! launchctl bootstrap "$domain" "$check_root/check.plist" >"$check_root/bootstrap.output" 2>&1; then
+  printf 'service_check_failure_code=bootstrap_failed\n' >&2
+  exit 1
+fi
 for ((attempt=0; attempt<90; attempt++)); do
   [[ ! -f "$check_root/result" ]] || break
   sleep 1
@@ -65,23 +87,5 @@ check_exit="$(cat "$check_root/result")"
 
 # status.sh includes tunnel bookkeeping and logs. Emit only fixed readiness
 # fields; raw diagnostic output remains private and is removed on exit.
-python3 - "$action" "$check_root/output" "$check_exit" <<'PY'
-import json, pathlib, re, sys
-action, file, code = sys.argv[1:]
-text = pathlib.Path(file).read_text(errors='replace')
-print(f'{action}_exit_code={code}')
-if action == 'doctor':
-    try:
-        report = json.loads(text)
-        print('doctor_ready=' + str(report.get('ready') is True).lower())
-        for check in report.get('checks', []):
-            if re.fullmatch(r'[a-z-]+', check.get('id', '')) and check.get('status') in ['pass', 'warning', 'failure']:
-                print('doctor_' + check['id'].replace('-', '_') + '=' + check['status'])
-    except ValueError:
-        print('doctor_report_unavailable=true')
-else:
-    for line in text.splitlines():
-        if re.fullmatch(r'[a-z_]+=(true|false|[0-9]+)', line) or line == 'example_title=Example Domain':
-            print(line)
-PY
+python3 "$REPO_ROOT/scripts/service-check-report.py" "$action" "$check_root/output" "$check_exit"
 exit "$check_exit"

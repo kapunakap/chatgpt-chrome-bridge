@@ -7,7 +7,9 @@ BROWSERJACK_SHIM="$REPO_ROOT/scripts/browserjack-current.sh"
 PREPARE_SH="$REPO_ROOT/scripts/prepare-browserjack.sh"
 SMOKE_TEST="$REPO_ROOT/scripts/browserjack-mcp-smoke.mjs"
 SERVICE_SH="$REPO_ROOT/scripts/service.sh"
-SERVICE_TARGET="gui/$(id -u)/${LOCAL_CHROME_LAUNCH_AGENT_LABEL:-com.kapunakap.chatgpt-chrome-bridge.local-chrome}"
+SERVICE_CHECK="$REPO_ROOT/scripts/service-check.sh"
+SERVICE_LABEL="${LOCAL_CHROME_LAUNCH_AGENT_LABEL:-com.kapunakap.chatgpt-chrome-bridge.local-chrome}"
+SERVICE_TARGET="gui/$(id -u)/$SERVICE_LABEL"
 APPROVAL_FILE="$(node "$FINGERPRINT_HELPER" config approvalsFile)"
 VERIFIED_BUILDS_FILE="$(node "$FINGERPRINT_HELPER" config verifiedBuildsFile)"
 ADAPTER_ID="$(node "$FINGERPRINT_HELPER" config adapterId)"
@@ -46,8 +48,37 @@ restore_file() {
   fi
 }
 
+check_staged_in_launchd() {
+  local staged="$1" report=''
+  if ! report="$(bash "$SERVICE_CHECK" doctor --approval-file "$staged")"; then
+    printf '%s\n' "$report"
+    fail "The launchd doctor failed."
+  fi
+  printf '%s\n' "$report"
+  grep -qx 'doctor_ready=true' <<<"$report" || fail "The launchd doctor did not verify readiness."
+  if ! report="$(bash "$SERVICE_CHECK" smoke --approval-file "$staged")"; then
+    printf '%s\n' "$report"
+    fail "The launchd Chrome smoke test failed."
+  fi
+  printf '%s\n' "$report"
+  grep -qx 'example_title=Example Domain' <<<"$report" || fail "The launchd Chrome smoke test did not verify Example Domain."
+}
+
 main() {
   [[ -t 0 ]] || fail "Run this review command interactively."
+  local launchd_check=false service_script="$SERVICE_SH"
+  if [[ "$#" -eq 2 && "$1" == --launchd && "$2" == /* ]]; then
+    local installed_root='' installed_program=''
+    local plist="${LOCAL_CHROME_LAUNCH_AGENT_PLIST:-$HOME/Library/LaunchAgents/$SERVICE_LABEL.plist}"
+    installed_root="$(cd "$2" && pwd -P)" || fail "The installed service checkout is unavailable."
+    installed_program="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$plist")" || fail "Could not verify the installed service launcher."
+    [[ "$installed_program" == "$installed_root/scripts/tunnel-client-current.sh" ]] || fail "The installed service uses a different checkout."
+    service_script="$installed_root/scripts/service.sh"
+    [[ -f "$service_script" ]] || fail "The installed checkout is missing service.sh."
+    launchd_check=true
+  elif [[ "$#" -ne 0 ]]; then
+    fail "Usage: bash scripts/review-browserjack-update.sh [--launchd /absolute/installed/checkout]"
+  fi
   [[ -x "$BROWSERJACK_SHIM" ]] || fail "BrowserJack launcher is missing: $BROWSERJACK_SHIM"
 
   local candidate_json=''
@@ -113,7 +144,7 @@ main() {
       restore_file "$APPROVAL_FILE" "$approval_backup"
       restore_file "$VERIFIED_BUILDS_FILE" "$verified_backup"
       if [[ "$was_running" == true ]]; then
-        bash "$SERVICE_SH" stop >/dev/null 2>&1 || true
+        bash "$service_script" stop >/dev/null 2>&1 || true
       fi
       printf 'Browser-runtime approval was rolled back; Local Chrome remains stopped.\n' >&2
     fi
@@ -123,24 +154,30 @@ main() {
   trap rollback EXIT
 
   if [[ "$was_running" == true ]]; then
-    bash "$SERVICE_SH" stop
+    bash "$service_script" stop
   fi
 
   if [[ ! -f "$PATCHED_ROOT/dist/cli.js" ]]; then
     BROWSERJACK_APPROVAL_FILE="$staged_approvals" bash "$PREPARE_SH"
   fi
-  BROWSERJACK_APPROVAL_FILE="$staged_approvals" "$BROWSERJACK_SHIM" doctor --live --json
-  BROWSERJACK_APPROVAL_FILE="$staged_approvals" node "$SMOKE_TEST"
+  if [[ "$launchd_check" == true ]]; then
+    check_staged_in_launchd "$staged_approvals"
+  else
+    BROWSERJACK_APPROVAL_FILE="$staged_approvals" "$BROWSERJACK_SHIM" doctor --live --json
+    BROWSERJACK_APPROVAL_FILE="$staged_approvals" node "$SMOKE_TEST"
+  fi
 
   node "$FINGERPRINT_HELPER" approve \
     --app "$APP" \
     --manifest "$MANIFEST" \
     --expected "$fingerprint" >/dev/null
   if [[ "$was_running" == true ]]; then
-    bash "$SERVICE_SH" start
+    bash "$service_script" start
   fi
 
   succeeded=true
+  rm -rf "$work_root"
+  trap - EXIT
   printf 'BROWSER_FINGERPRINT_APPROVED=1\n'
   printf 'fingerprint=%s\n' "$fingerprint"
 }
