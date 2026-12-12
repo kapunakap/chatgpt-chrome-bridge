@@ -545,7 +545,9 @@ PY
   cd "$SRC_ROOT"
   npm ci --quiet
   npm run check --silent
-  npm test --silent
+  # Compatibility tests supply their own temporary home. Never write their
+  # synthetic fingerprints into the caller's verified-build cache.
+  env -u BROWSERJACK_VERIFIED_BUILDS_FILE npm test --silent
 )
 
 [[ -f "$SRC_ROOT/dist/cli.js" ]] || fail "Pinned BrowserJack build did not produce dist/cli.js."
