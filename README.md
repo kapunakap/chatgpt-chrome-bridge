@@ -37,7 +37,7 @@ Successful `js_reset` responses and the live `js` tool description include the c
 
 `BRIDGE_LOCAL_READY=1` covers startup and backend discovery only. Page-operation acceptance requires `node scripts/browserjack-mcp-smoke.mjs`; failures include the exact smoke stage.
 
-- macOS on Apple Silicon
+- macOS on Apple Silicon for the hosted service. The standalone DevKit Chrome review build also supports native Intel Node (x64) on Intel Macs with matching signed Chrome components. Rosetta is unsupported.
 - official ChatGPT/Codex desktop app installed at `/Applications/ChatGPT.app`
 - the official ChatGPT/Codex Chrome integration already installed and working in Chrome
 - Homebrew
