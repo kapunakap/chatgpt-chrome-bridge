@@ -306,8 +306,8 @@ test("isolated tab cleanup finishes exactly the turn that ran the action", async
   assert.match(response.result.content[1].text, /finished the isolated browser turn/);
 
   const calls = (await readJsonLines(info.sessionLog)).filter(entry => entry.method === "tools/call");
-  assert.deepEqual(calls.map(entry => entry.tool), ["js", "turn_ended"]);
-  const [action, cleanup] = calls;
+  assert.deepEqual(calls.map(entry => entry.tool), ["js", "turn_ended", "js_reset"]);
+  const [action, cleanup, reset] = calls;
   const metadata = action.meta[metadataKey];
   assert.match(metadata.session_id, /^local-chrome-scoped-/);
   assert.equal(action.code, code);
@@ -315,6 +315,8 @@ test("isolated tab cleanup finishes exactly the turn that ran the action", async
     hook_event_name: "Stop", session_id: metadata.session_id, turn_id: metadata.turn_id,
   });
   assert.deepEqual(cleanup.meta[metadataKey], metadata);
+  assert.deepEqual(reset.meta[metadataKey], metadata);
+  assert.deepEqual(reset.args, {});
 
   const hostMetadata = { session_id: "host-test", turn_id: "host-turn" };
   send(bridge.child, { ...request, id: 3, params: { ...request.params, _meta: { [metadataKey]: hostMetadata } } });

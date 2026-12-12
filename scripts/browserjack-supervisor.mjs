@@ -955,6 +955,35 @@ async function main() {
 
   async function finishBrowserCall(child, reply, metadata) {
     const released = await finishSignedChromeTurn(child, metadata);
+    // Each isolated call has a unique REPL. End the browser turn first so
+    // Chrome can release user tabs and close temporary tabs before reset.
+    if (released) {
+      const cleanup = cleanups.get(child);
+      try {
+        const reset = await invokeInternalRequest({
+          child,
+          pending: cleanup.pending,
+          reservedIds: cleanup.reservedIds,
+          timeoutMs: 5_000,
+          request: {
+            jsonrpc: "2.0",
+            id: `browserjack-worker-reset-${randomUUID()}`,
+            method: "tools/call",
+            params: {
+              name: "js_reset",
+              arguments: {},
+              _meta: { [browserTurnMetadataKey]: metadata },
+            },
+          },
+        });
+        if (!reset.result || reset.error || reset.result.isError) throw new Error("Reset rejected");
+        protocolLog("Isolated worker cleanup completed");
+      } catch {
+        protocolLog("Isolated worker cleanup failed");
+      } finally {
+        armHostedTabCleanup();
+      }
+    }
     protocolLog(released ? "Finished scoped Chrome browser work" : "Scoped Chrome tab cleanup did not complete");
     if (!reply.result) return reply;
     const text = released
