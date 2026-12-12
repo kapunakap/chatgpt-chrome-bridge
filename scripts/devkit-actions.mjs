@@ -6,7 +6,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 
 const TAB_ID = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -32,9 +36,67 @@ function assertOrigin(value) {
   if (origin !== value) throw Error("INVALID_ORIGIN");
   return origin;
 }
+const labels = value => typeof value === "string" && /^[^\x00-\x1f\x7f]{1,160}$/.test(value) && value === value.trim();
+const exact = (obj, fields) => Object.keys(obj).sort().join(",") === fields;
+const bounded = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
+
+function validAction(a) {
+  if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+  switch (a.kind) {
+    case "click": return exact(a,"kind,label,role") && labels(a.label) &&
+      ["button","link","radio","tab","menuitem"].includes(a.role);
+    case "press": return exact(a,"key,kind") &&
+      ["Tab","Shift+Tab","ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Escape","Enter","Space","Home","End"].includes(a.key);
+    case "scroll": return exact(a,"direction,kind,pixels") &&
+      ["up","down"].includes(a.direction) && bounded(a.pixels,1,1500);
+    case "select": return exact(a,"kind,label,option") && labels(a.label) && labels(a.option);
+    case "upload": return exact(a,"fileId,kind,label") && labels(a.label) &&
+      typeof a.fileId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(a.fileId);
+    case "download": return exact(a,"kind,label") && labels(a.label);
+    case "close": return exact(a,"kind");
+    default: return false;
+  }
+}
+
+async function compactCapture(message) {
+  const images = message?.result?.content?.filter(item => item.type === "image") ?? [];
+  if (images.length !== 1 || !["image/jpeg","image/png"].includes(images[0].mimeType) ||
+      typeof images[0].data !== "string" || images[0].data.length > 8_000_000) throw Error("INVALID_BROWSER_RESULT");
+  const directory = await mkdtemp(join(tmpdir(), "devkit-capture-"));
+  try {
+    const input = join(directory,"screen");
+    const output = join(directory,"preview.jpg");
+    await writeFile(input, Buffer.from(images[0].data,"base64"), {mode:0o600,flag:"wx"});
+    for (const size of [680,420,260,160]) {
+      await promisify(execFile)("/usr/bin/sips", ["-Z", String(size), "-s","format","jpeg","-s","formatOptions","56",input,"--out",output], {timeout:1000});
+      const data = await readFile(output,"base64");
+      if (data.startsWith("/9j/") && data.length <= 18000) return data;
+    }
+    throw Error("RESPONSE_TOO_LARGE");
+  } finally {
+    await rm(directory,{recursive:true,force:true});
+  }
+}
+
 export function validateDevKitAction(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("INVALID_REQUEST");
   const keys = Object.keys(value).sort();
+  if (value.op === "action" || value.op === "screenshot") {
+    if (typeof value.tabId !== "string" || !TAB_ID.test(value.tabId)) throw Error("INVALID_REQUEST");
+    const target = {op:value.op, origin:assertOrigin(value.origin), tabId:value.tabId};
+    if (value.op === "action" && exact(value,"action,op,origin,requestId,tabId") &&
+        typeof value.requestId === "string" && REQUEST_ID.test(value.requestId) && validAction(value.action)) {
+      return {...target,requestId:value.requestId,action:value.action};
+    }
+    if (value.op === "screenshot") {
+      if (exact(value,"op,origin,tabId")) return target;
+      const clip = value.clip;
+      if (exact(value,"clip,op,origin,tabId") && clip && exact(clip,"height,width,x,y") &&
+          bounded(clip.x,0,10000) && bounded(clip.y,0,10000) &&
+          bounded(clip.width,1,1200) && bounded(clip.height,1,1200)) return {...target,clip};
+    }
+    throw Error("INVALID_REQUEST");
+  }
   if (value.op === "tabs_list" && keys.join(",") === "op,origins" &&
       Array.isArray(value.origins) && value.origins.length > 0 && value.origins.length <= 10 &&
       value.origins.every(origin => typeof origin === "string" && origin === publicOrigin(origin))) {
@@ -63,6 +125,9 @@ export function validateDevKitAction(value) {
 }
 export function fixedBrowserActionRequest(id, action, { deadlineAt = Date.now() + ACTION_TIMEOUT_MS } = {}) {
   const safe = validateDevKitAction(action);
+  if (safe.action?.kind === "upload") {
+    safe.file = join(homedir(),".config","devkit-chrome-uploads",safe.action.fileId,"upload.txt");
+  }
   if (!Number.isSafeInteger(deadlineAt)) throw Error("INVALID_DEADLINE");
   // The ONLY injected value is a JSON literal of schema-validated fields.
   const code = `
@@ -113,7 +178,7 @@ await (async () => {
       id: String(tab.id).slice(0, 128), origin: origin(tab.url),
       title: String(tab.title ?? "").slice(0, 200),
     })) };
-  } else if (request.op === "read" || request.op === "click" || request.op === "fill") {
+  } else if (["read", "click", "fill", "action", "screenshot"].includes(request.op)) {
     requireTime();
     const owned = binding.ownedTabs.get(request.tabId);
     let tab = owned;
@@ -133,7 +198,88 @@ await (async () => {
     }
     if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_DENIED");
     requireTime();
-    if (request.op === "read") {
+    if (request.op === "action" || request.op === "screenshot") {
+      const title = String(await tab.title()).slice(0,200);
+      const check = async () => {
+        if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
+        requireTime();
+      };
+      const timeoutMs = () => Math.max(1,deadlineAt - Date.now());
+      const target = async locator => {
+        if (await locator.count() !== 1 || !await locator.isVisible()) throw Error("AMBIGUOUS_TARGET");
+        await check();
+        return locator;
+      };
+      await check();
+      result = {tabId:request.tabId,origin:request.origin,title};
+      if (request.op === "screenshot") {
+        const image = await tab.screenshot(request.clip ? {clip:request.clip} : {});
+        await check();
+        await nodeRepl.emitImage(image);
+      } else {
+        const a = request.action;
+        switch (a.kind) {
+          case "click": {
+            const field = await target(tab.playwright.getByRole(a.role,{name:a.label,exact:true}));
+            const permitted = await field.evaluate(element => {
+              if (element.closest("form") && ["submit","reset"].includes(element.type)) return false;
+              if (element.matches("input[type=file],input[type=password],input[type=image]")) return false;
+              const link = element.closest("a[href]");
+              return !link || (!link.hasAttribute("download") && new URL(link.href).origin === location.origin);
+            });
+            if (!permitted) throw Error("INTERACTION_TARGET_NOT_ALLOWED");
+            await check();
+            await field.click({timeoutMs:timeoutMs()});
+            break;
+          }
+          case "select": {
+            const field = await target(tab.playwright.getByRole("combobox",{name:a.label,exact:true}).and(tab.playwright.locator("select:enabled")));
+            await field.selectOption({label:a.option},{timeoutMs:timeoutMs()});
+            break;
+          }
+          case "press": {
+            const field = await target(tab.playwright.locator(":focus:not(input[type=password]):not(input[type=file])"));
+            if (["Enter","Space"].includes(a.key) && await field.evaluate(element =>
+              Boolean(element.closest("form,a[href],input[type=file],input[type=password]")))) {
+              throw Error("INTERACTION_TARGET_NOT_ALLOWED");
+            }
+            await check();
+            await field.press(a.key,{timeoutMs:timeoutMs()});
+            break;
+          }
+          case "scroll": {
+            const viewport = await tab.playwright.evaluate(() => ({x:Math.floor(innerWidth/2),y:Math.floor(innerHeight/2)}));
+            await check();
+            await tab.cua.scroll({...viewport,scrollX:0,scrollY:a.direction === "down" ? a.pixels : -a.pixels});
+            break;
+          }
+          case "upload": {
+            const control = await target(tab.playwright.getByLabel(a.label,{exact:true}).and(tab.playwright.locator('input[type="file"]:enabled')));
+            const [chooser] = await Promise.all([tab.playwright.waitForEvent("filechooser",{timeoutMs:timeoutMs()}),control.click({timeoutMs:timeoutMs()})]);
+            await check();
+            await chooser.setFiles([request.file]);
+            break;
+          }
+          case "download": {
+            const link = await target(tab.playwright.getByRole("link",{name:a.label,exact:true}));
+            const href = await link.evaluate(element => element.href);
+            if (origin(href) !== request.origin) throw Error("DOWNLOAD_ORIGIN_DENIED");
+            await check();
+            await Promise.all([tab.playwright.waitForEvent("download",{timeoutMs:timeoutMs()}),link.click({timeoutMs:timeoutMs()})]);
+            break;
+          }
+          case "close":
+            if (!owned) throw Error("TAB_NOT_OPENED_BY_DEVKIT");
+            await tab.close();
+            binding.ownedTabs.delete(request.tabId);
+            break;
+          default: throw Error("INVALID_REQUEST");
+        }
+        if (a.kind !== "close") await check();
+        result.performed = true;
+        result.kind = a.kind;
+      }
+    } else if (request.op === "read") {
       const [title, snapshot] = await Promise.all([tab.title(), tab.playwright.domSnapshot()]);
       if (typeof snapshot !== "string" || /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(snapshot.trimStart())) {
         throw Error("INVALID_BROWSER_SNAPSHOT");
@@ -238,11 +384,13 @@ export function browserActionResult(message, op) {
   assertOrigin(data.origin);
   if (op === "read" && typeof data.text !== "string") throw Error("INVALID_BROWSER_RESULT");
   if (op === "read" && /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(data.text.trimStart())) throw Error("INVALID_BROWSER_RESULT");
+  if (op === "action" && (data.performed !== true || typeof data.kind !== "string")) throw Error("INVALID_BROWSER_RESULT");
   if (op === "click" && typeof data.checked !== "boolean") throw Error("INVALID_BROWSER_RESULT");
   if (op === "fill" && data.valueMatches !== true) throw Error("INVALID_BROWSER_RESULT");
   return { tabId: data.tabId, origin: data.origin.slice(0, 256),
     title: data.title.slice(0, 200),
     ...(op === "read" ? { text: data.text.slice(0, 8000) } : {}),
+    ...(op === "action" ? {performed:true,kind:data.kind} : {}),
     ...(op === "click" ? { checked: data.checked } : {}),
     ...(op === "fill" ? { valueMatches: true } : {}),
   };
@@ -281,7 +429,7 @@ export function createDevKitActionHandler({ invoke, actionTimeoutMs = ACTION_TIM
       replied = true;
       clearTimeout(timer);
       const encoded = JSON.stringify(result);
-      socket.end(Buffer.byteLength(encoded + "\n") <= RESPONSE_LIMIT ? encoded + "\n" : '{"error":"RESPONSE_TOO_LARGE"}\n');
+      socket.end(Buffer.byteLength(encoded + "\n") <= (result.mimeType === "image/jpeg" ? 21000 : RESPONSE_LIMIT) ? encoded + "\n" : '{"error":"RESPONSE_TOO_LARGE"}\n');
     };
     const timer = setTimeout(() => {
       const result = { error: unknownOutcome ?? "ACTION_DEADLINE_EXCEEDED" };
@@ -301,7 +449,7 @@ export function createDevKitActionHandler({ invoke, actionTimeoutMs = ACTION_TIM
         try {
           if (closed || replied || Date.now() >= deadlineAt) throw Error("ACTION_DEADLINE_EXCEEDED");
           action = validateDevKitAction(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          if (action.op === "navigate" || action.op === "click" || action.op === "fill") {
+          if (["navigate","click","fill","action"].includes(action.op)) {
             fingerprint = createHash("sha256").update(JSON.stringify(action)).digest("hex");
             const previous = attempts.get(action.requestId);
             if (previous) {
@@ -318,7 +466,12 @@ export function createDevKitActionHandler({ invoke, actionTimeoutMs = ACTION_TIM
           if (action.op === "navigate") {
             if (result.origin !== publicOrigin(action.url)) throw Error("NAVIGATION_REDIRECTED");
           }
-          if ((action.op === "click" || action.op === "fill") && (result.origin !== action.origin || result.tabId !== action.tabId))
+          if (action.op === "screenshot") {
+            result.data = await compactCapture(response);
+            result.mimeType = "image/jpeg";
+          }
+          if (action.op === "action" && result.kind !== action.action.kind) throw Error("INVALID_BROWSER_RESULT");
+          if (["click","fill","action","screenshot"].includes(action.op) && (result.origin !== action.origin || result.tabId !== action.tabId))
             throw Error("INVALID_BROWSER_RESULT");
           if (fingerprint) attempts.set(action.requestId, { fingerprint, result });
           return result;

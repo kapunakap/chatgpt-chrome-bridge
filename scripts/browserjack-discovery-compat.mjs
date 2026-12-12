@@ -300,6 +300,7 @@ function fixedProbeRequest(id) {
 }
 
 async function createHealthServer({ child, pending, reservedIds, mode }) {
+  let lastProbe;
   const probeRequest = mode === "devkit" ? fixedDevKitReadinessRequest : fixedProbeRequest;
   await prepareSocketPath(healthSocketPath);
   const clients = new Set();
@@ -314,7 +315,13 @@ async function createHealthServer({ child, pending, reservedIds, mode }) {
     });
     socket.once("end", async () => {
       clearTimeout(inputTimer);
-      if (request.toString("utf8").trim() !== '{"op":"probe"}') {
+      const operation = request.toString("utf8").trim();
+      if (operation === '{"op":"watch"}') {
+        const current = lastProbe && Date.now() - lastProbe.at < 60000;
+        socket.end(JSON.stringify(current ? lastProbe.result : {ok:false,needsProbe:true}) + "\n");
+        return;
+      }
+      if (operation !== '{"op":"probe"}') {
         socket.end(`${JSON.stringify({ ok: false, error: "invalid request" })}\n`);
         return;
       }
@@ -347,11 +354,15 @@ async function createHealthServer({ child, pending, reservedIds, mode }) {
         const result = mode === "devkit"
           ? { ok: true, ...devkitReadinessResult(response) }
           : readinessFromToolResponse(response);
-        if (result.ok && process.env.BROWSERJACK_DEVKIT_ACTIONS_ENABLED === "true")
+        if (result.ok && process.env.BROWSERJACK_DEVKIT_ACTIONS_ENABLED === "true") {
           result.interactionProtocol = INTERACTION_PROTOCOL;
-        socket.end(`${JSON.stringify(result)}\n`);
+          result.extendedActions = true;
+        }
+        lastProbe = {at:Date.now(),result};
+        socket.end(JSON.stringify(result) + "\n");
       } catch (error) {
-        socket.end(`${JSON.stringify(healthFailure(error))}\n`);
+        lastProbe = undefined;
+        socket.end(JSON.stringify(healthFailure(error)) + "\n");
       }
     });
     socket.on("error", () => {});

@@ -324,6 +324,10 @@ Grants live only in the running DevKit Agent, expire after 15 minutes, and clear
 on disconnect or restart. `read` allows listing and reading on that origin.
 `navigate` opens a new tab. `interact` allows entering ordinary text and clicking
 a native checkbox by exact visible label. Read the target tab before interacting.
+The extended action capability separates page controls, screenshots and file transfer.
+Use a local control grant for button clicks, same-origin links, scrolling, selection,
+supported keys and closing a DevKit-created tab. Capture permits a compact JPEG.
+Transfer permits a one-use Mac-selected text upload or a same-origin download.
 Navigation URLs use public HTTPS without credentials, query parameters or fragments.
 Writes use a fresh request ID. Inspect the current tab after an unknown outcome.
 

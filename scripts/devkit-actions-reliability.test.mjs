@@ -281,3 +281,38 @@ test("late private responses are swallowed after timeout and never forwarded to 
   assert.equal(reservedIds.size, 0);
   assert.equal(consumeInternalResponse({ jsonrpc: "2.0", id: "hosted", result: {} }, pending, reservedIds), false);
 });
+
+test("extended controls enforce exact target, session ownership and same-origin download", async () => {
+  const f = browserFixture();
+  const request = action => ({op:"action",tabId:"user-tab",requestId:"act",origin:"https://example.com",action});
+  let count = 1;
+  const received = [];
+  const field = {
+    count:async()=>count, isVisible:async()=>true, and:()=>field,
+    click:async()=>received.push("click"), press:async key=>received.push(key),
+    selectOption:async choice=>received.push(choice.label), evaluate:async()=>"https://private.example/test.txt",
+  };
+  Object.assign(f.tab.playwright,{
+    getByRole:(role,options)=>{assert.equal(options.exact,true); return field;},
+    getByLabel:()=>field,locator:()=>field,evaluate:async()=>({x:20,y:30}),
+  });
+  f.tab.cua={scroll:async value=>received.push(value.scrollY)};
+  for (const action of [
+    {kind:"click",role:"button",label:"Show details"},
+    {kind:"press",key:"ArrowDown"},
+    {kind:"select",label:"Options",option:"Two"},
+    {kind:"scroll",direction:"up",pixels:350},
+  ]) {
+    const result = await f.run(request(action));
+    assert.equal(result.kind,action.kind);
+    assert.equal(result.performed,true);
+  }
+  assert.deepEqual(received,["click","ArrowDown","Two",-350]);
+  await assert.rejects(f.run(request({kind:"close"})),/TAB_NOT_OPENED/);
+  await assert.rejects(f.run(request({kind:"download",label:"Test"})),/DOWNLOAD_ORIGIN_DENIED/);
+  count=2;
+  await assert.rejects(f.run(request({kind:"click",role:"button",label:"Open"})),/AMBIGUOUS_TARGET/);
+  await assert.rejects(f.run(request({kind:"upload",label:"File",fileId:"../../secret"})),/INVALID_REQUEST/);
+  await assert.rejects(f.run(request({kind:"press",key:"Meta+Q"})),/INVALID_REQUEST/);
+  assert.equal(received.length,4);
+});
