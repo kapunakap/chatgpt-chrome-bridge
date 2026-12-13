@@ -111,12 +111,14 @@ export function devkitReadinessResult(message) {
  * Failures stop initialization. No automatic tool/action retry occurs here.
  */
 export async function initializeDevKitSession({ invoke, notify, requestId }) {
+  // This first call also waits for signed app validation and the cold Node
+  // runtime. On Intel that took 37.5s. Leave all tool deadlines unchanged.
   const initialized = await invoke({
     jsonrpc: "2.0", id: requestId(), method: "initialize", params: {
       protocolVersion: PROTOCOL_VERSION, capabilities: {},
       clientInfo: { name: "devkit-chrome-session-owner", version: "0.1.0" },
     },
-  }, 20_000);
+  }, 90_000);
   const result = initialized?.result;
   if (initialized?.error || !result || result.protocolVersion !== PROTOCOL_VERSION ||
       !result.capabilities || typeof result.capabilities !== "object" ||

@@ -40,7 +40,7 @@ test("cold start uses one ordinary handshake before fixed browser readiness and 
   assert.deepEqual(calls.map(call => call.message.method), ["initialize", "notifications/initialized", "tools/list", "tools/call"]);
   assert.equal(value.owner, "devkit");
   assert.deepEqual(calls[0].message.params.capabilities, {});
-  assert.deepEqual(calls.filter(call => call.timeoutMs).map(call => call.timeoutMs), [20000, 5000, 30000]);
+  assert.deepEqual(calls.filter(call => call.timeoutMs).map(call => call.timeoutMs), [90000, 5000, 30000]);
   for (const call of calls) {
     const encoded = JSON.stringify(call.message);
     assert.ok(!encoded.includes('"_meta"'));
