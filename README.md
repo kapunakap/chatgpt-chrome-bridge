@@ -200,7 +200,9 @@ For interactive fingerprint review from a chat-scoped terminal, use `bash script
 
 This also fails closed unless tunnel-client is exactly `0.0.14` and reports the initialized-notification compatibility mode enabled.
 
-The direct smoke test can display an OpenAI site permission request in an interactive terminal, including SSH with a terminal allocated. For the exact https://example.com request marked persistent, type ALLOW only if you want ongoing access for that origin. Enter declines. A missing terminal, timeout, different origin or additional form fields cannot grant access. The runtime fingerprint and the website permission are separate. No decision is automatically forwarded to the hosted service or DevKit agent.
+The direct smoke test accepts permission decisions in an interactive terminal, including SSH with a terminal allocated. For the exact persistent https://example.com request, type `REMEMBER` to save the decision after a successful test or `ALLOW` to approve without saving locally. Enter declines. A new signed runtime fingerprint requires a new decision. Hosted sessions, noninteractive jobs, custom launchers and the DevKit agent cannot use this choice.
+
+To revoke the direct verifier’s saved permission, run `node scripts/browserjack-mcp-smoke.mjs --forget-example`. This leaves runtime trust, pairing, and site grants unchanged.
 
 Run the direct MCP/Chrome smoke test:
 

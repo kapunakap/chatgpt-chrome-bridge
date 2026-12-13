@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
-import { smokeConsent } from "./browserjack-smoke-consent.mjs";
+import { forgetExample, smokeConsent, smokePermissionStore } from "./browserjack-smoke-consent.mjs";
+import { inspectRuntime } from "./browserjack-fingerprint.mjs";
+import { homedir } from "node:os";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -10,7 +12,21 @@ import { createInterface } from "node:readline";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = process.env.BROWSERJACK_COMMAND ?? resolve(repoRoot, "scripts/browserjack-current.sh");
 const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
-const consent = smokeConsent(interactive);
+const consentDir = resolve(homedir(), ".config/chatgpt-browser-bridge");
+const forget = process.argv.length === 3 && process.argv[2] === "--forget-example";
+let store = null;
+if (forget) {
+  await forgetExample(consentDir);
+  console.log("Removed the direct smoke test permission for https://example.com.");
+  process.exit(0);
+}
+if (interactive && !process.env.BROWSERJACK_COMMAND &&
+    !process.env.CHATGPT_APP_PATH && !process.env.BROWSERJACK_MANIFEST_PATH) {
+  const runtime = await inspectRuntime();
+  if (!runtime.approved) throw Error("Browser runtime approval required");
+  store = smokePermissionStore(consentDir, runtime.fingerprint);
+}
+const consent = smokeConsent(interactive, undefined, store);
 const timeoutMs = interactive ? 120_000 : 45_000;
 const child = spawn(launcher, ["run"], {
   cwd: repoRoot,
@@ -175,6 +191,7 @@ try {
     throw new Error(`Unexpected browser smoke result: ${rendered}`);
   }
 
+  console.log("example_consent=" + await consent.complete());
   console.log("mcp_initialized=true");
   console.log("js_tool_discovered=true");
   console.log("chrome_backend_available=true");
