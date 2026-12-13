@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { smokeConsent } from "./browserjack-smoke-consent.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -8,7 +9,9 @@ import { createInterface } from "node:readline";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = process.env.BROWSERJACK_COMMAND ?? resolve(repoRoot, "scripts/browserjack-current.sh");
-const timeoutMs = 45_000;
+const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
+const consent = smokeConsent(interactive);
+const timeoutMs = interactive ? 120_000 : 45_000;
 const child = spawn(launcher, ["run"], {
   cwd: repoRoot,
   detached: true,
@@ -30,6 +33,16 @@ lines.on("line", (line) => {
   try {
     message = JSON.parse(line);
   } catch {
+    return;
+  }
+  if (!message || typeof message !== "object") return;
+  // Server requests have an independent ID space, even during tools/call.
+  if (Object.hasOwn(message, "method")) {
+    if (typeof message.id === "string" || Number.isSafeInteger(message.id)) {
+      void consent.respond(message, pending.has(3)).then(response => {
+        if (child.stdin.writable && !child.stdin.destroyed) send(response);
+      });
+    }
     return;
   }
   const waiter = pending.get(message.id);
@@ -75,7 +88,7 @@ const timeout = setTimeout(() => {
 try {
   const initialized = await request(1, "initialize", {
     protocolVersion: "2025-06-18",
-    capabilities: {},
+    capabilities: interactive ? { elicitation: {} } : {},
     clientInfo: { name: "chatgpt-browser-bridge-smoke", version: "1" },
   });
   if (initialized.error) throw new Error(`MCP initialize failed: ${initialized.error.message}`);
@@ -171,6 +184,7 @@ try {
   if (stderr) console.error(`browserjack_stderr=${stderr}`);
   process.exitCode = 1;
 } finally {
+  consent.close();
   clearTimeout(timeout);
   child.stdin.end();
   lines.close();

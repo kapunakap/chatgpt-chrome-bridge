@@ -200,6 +200,8 @@ For interactive fingerprint review from a chat-scoped terminal, use `bash script
 
 This also fails closed unless tunnel-client is exactly `0.0.14` and reports the initialized-notification compatibility mode enabled.
 
+The direct smoke test can display an OpenAI site permission request in an interactive terminal, including SSH with a terminal allocated. For the exact https://example.com request marked persistent, type ALLOW only if you want ongoing access for that origin. Enter declines. A missing terminal, timeout, different origin or additional form fields cannot grant access. The runtime fingerprint and the website permission are separate. No decision is automatically forwarded to the hosted service or DevKit agent.
+
 Run the direct MCP/Chrome smoke test:
 
 ```bash
