@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  handshakeDeadlineMs,
   applySuccessfulRevalidation,
   blockedResponse,
   canPollRuntime,
@@ -241,4 +242,13 @@ test("only browser availability failures are retryable", () => {
   assert.equal(isTransientBrowserFailure("ChatGPT.app strict signature verification failed"), false);
   assert.equal(retryDelay(0), 2000);
   assert.equal(retryDelay(99), 60000);
+});
+
+test("only an explicitly enabled DevKit owner has the longer cold handshake", () => {
+  const owner = {BROWSERJACK_DEVKIT_SESSION_OWNER:"devkit"};
+  const actions = {BROWSERJACK_DEVKIT_ACTIONS_ENABLED:"true"};
+  for (const env of [{}, owner, actions, {...actions,BROWSERJACK_DEVKIT_SESSION_OWNER:"hosted"}]) {
+    assert.equal(handshakeDeadlineMs(env), 15_000);
+  }
+  assert.equal(handshakeDeadlineMs({...owner,...actions}), 60_000);
 });

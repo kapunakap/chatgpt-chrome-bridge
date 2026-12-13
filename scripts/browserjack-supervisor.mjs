@@ -24,7 +24,11 @@ const defaultFullInspectionMs = 300_000;
 const maxDiagnosticBytes = 16_384;
 // Cold-starting the verified Node REPL can exceed five seconds after a desktop update.
 // Keep initialization bounded, but allow one normal runtime startup to complete.
-const mcpHandshakeTimeoutMs = 15_000;
+export function handshakeDeadlineMs(env) {
+  return env.BROWSERJACK_DEVKIT_SESSION_OWNER === "devkit" &&
+    env.BROWSERJACK_DEVKIT_ACTIONS_ENABLED === "true" ? 60_000 : 15_000;
+}
+const mcpHandshakeTimeoutMs = handshakeDeadlineMs(process.env);
 const maxPendingMcpMessages = 32;
 const maxPendingMcpBytes = 1_048_576;
 const mcpInitializationErrorCode = -32002;
