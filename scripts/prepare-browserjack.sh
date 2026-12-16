@@ -19,7 +19,13 @@ fail() {
 }
 
 [[ "$(uname -s)" == "Darwin" ]] || fail "This bridge requires macOS."
-[[ "$(uname -m)" == "arm64" ]] || fail "This bridge currently requires Apple Silicon (arm64)."
+case "$(uname -m):$(node -p 'process.arch')" in
+  arm64:arm64|x86_64:x64) ;;
+  *) fail "Use native Node on an Apple Silicon or Intel Mac." ;;
+esac
+if [[ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
+  fail "Run this installer in a native terminal, outside Rosetta."
+fi
 for cmd in git node npm python3; do
   command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required."
 done
@@ -67,6 +73,21 @@ types_path = Path(sys.argv[7])
 launch_path = Path(sys.argv[8])
 launch_test_path = Path(sys.argv[9])
 compat_test_path = Path(sys.argv[10])
+
+# The pinned TypeScript sources use process.arch for native host discovery.
+# Extend only the root package CPU list, never dependency or trust metadata.
+import json
+import platform
+if platform.machine() == "x86_64":
+    root = app_path.parents[2]
+    for filename in ("package.json", "package-lock.json"):
+        manifest = root / filename
+        data = json.loads(manifest.read_text())
+        package = data if filename == "package.json" else data["packages"][""]
+        if package.get("cpu") != ["arm64"] or package.get("os") != ["darwin"]:
+            raise SystemExit("Unexpected BrowserJack platform metadata")
+        package["cpu"].append("x64")
+        manifest.write_text(json.dumps(data, indent=2) + "\n")
 
 app = app_path.read_text()
 old = '''  const browserClientPath = join(chromePluginPath, "scripts", "browser-client.mjs");'''
@@ -524,7 +545,9 @@ PY
   cd "$SRC_ROOT"
   npm ci --quiet
   npm run check --silent
-  npm test --silent
+  # Compatibility tests supply their own temporary home. Never write their
+  # synthetic fingerprints into the caller's verified-build cache.
+  env -u BROWSERJACK_VERIFIED_BUILDS_FILE npm test --silent
 )
 
 [[ -f "$SRC_ROOT/dist/cli.js" ]] || fail "Pinned BrowserJack build did not produce dist/cli.js."

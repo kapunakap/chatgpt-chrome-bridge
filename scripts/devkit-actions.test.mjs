@@ -67,3 +67,22 @@ test("fixed tool code has no caller-supplied JavaScript path", () => {
   assert.match(req.params.arguments.code, /tabs.new/);
   assert.throws(() => browserActionResult({ result: { content: [{ type: "text", text: "x" }] } }, "read"), /INVALID_BROWSER_RESULT/);
 });
+test("targeted navigation stays on the exact origin and refuses credential URLs",()=>{
+  const source={op:"action",origin:"https://example.com",tabId:"page",requestId:"next"};
+  const navigate=url=>validateDevKitAction({...source,action:{kind:"navigate",url}});
+  const url="https://example.com/search?q=DevKit+Chrome&page=2#results";
+  assert.equal(navigate(url).action.url,url);
+  for(const denied of ["https://other.example/","https://example.com/?token=top","https://example.com/?q=token%20data",
+    "https://u:pw@example.com/","https://example.com/#access_token=secret","https://127.0.0.1/"]) {
+    assert.throws(()=>navigate(denied),/URL_NOT_ALLOWED/);
+  }
+});
+test("read projection and image bounds reject conflicting and executable input",()=>{
+  const target={origin:"https://example.com",tabId:"page"};
+  const read={op:"read",...target,selector:"article h1",offset:8};
+  assert.deepEqual(validateDevKitAction(read),read);
+  for(const req of [{...read,offset:-1},{...read,selector:"css=div >> xpath=//a"},{...read,script:"evil"},
+      {op:"screenshot",...target,fullPage:true,clip:{x:0,y:0,width:60,height:60}}]) {
+    assert.throws(()=>validateDevKitAction(req),/INVALID_REQUEST/);
+  }
+});

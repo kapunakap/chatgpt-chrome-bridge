@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+import { forgetExample, smokeConsent, smokePermissionStore } from "./browserjack-smoke-consent.mjs";
+import { inspectRuntime } from "./browserjack-fingerprint.mjs";
+import { homedir } from "node:os";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -9,12 +12,28 @@ import { createInterface } from "node:readline";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = process.env.BROWSERJACK_COMMAND ?? resolve(repoRoot, "scripts/browserjack-current.sh");
 const args = process.argv.slice(2);
-if (args.length && (args.length !== 2 || args[0] !== "--candidate-cli")) {
-  throw new Error("Usage: browserjack-mcp-smoke.mjs [--candidate-cli PATH]");
+const forget = args.length === 1 && args[0] === "--forget-example";
+if (!forget && args.length && (args.length !== 2 || args[0] !== "--candidate-cli")) {
+  throw new Error("Usage: browserjack-mcp-smoke.mjs [--candidate-cli PATH | --forget-example]");
 }
 const candidateCli = args[1];
 const candidateRuntime = candidateCli ? JSON.parse(process.env.BROWSERJACK_VALIDATED_RUNTIME_JSON) : null;
-const timeoutMs = 45_000;
+const interactive = !candidateCli && Boolean(process.stdin.isTTY && process.stderr.isTTY);
+const consentDir = resolve(homedir(), ".config/chatgpt-browser-bridge");
+let store = null;
+if (forget) {
+  await forgetExample(consentDir);
+  console.log("Removed the direct smoke test permission for https://example.com.");
+  process.exit(0);
+}
+if (interactive && !process.env.BROWSERJACK_COMMAND &&
+    !process.env.CHATGPT_APP_PATH && !process.env.BROWSERJACK_MANIFEST_PATH) {
+  const runtime = await inspectRuntime();
+  if (!runtime.approved) throw Error("Browser runtime approval required");
+  store = smokePermissionStore(consentDir, runtime.fingerprint);
+}
+const consent = smokeConsent(interactive, undefined, store);
+const timeoutMs = interactive ? 120_000 : 45_000;
 const child = spawn(candidateCli ? process.execPath : launcher, candidateCli ? [candidateCli, "run"] : ["run"], {
   cwd: candidateRuntime?.codexHome ?? repoRoot,
   detached: true,
@@ -36,6 +55,16 @@ lines.on("line", (line) => {
   try {
     message = JSON.parse(line);
   } catch {
+    return;
+  }
+  if (!message || typeof message !== "object") return;
+  // Server requests have an independent ID space, even during tools/call.
+  if (Object.hasOwn(message, "method")) {
+    if (typeof message.id === "string" || Number.isSafeInteger(message.id)) {
+      void consent.respond(message, pending.has(3)).then(response => {
+        if (child.stdin.writable && !child.stdin.destroyed) send(response);
+      });
+    }
     return;
   }
   const waiter = pending.get(message.id);
@@ -83,7 +112,7 @@ const timeout = setTimeout(() => {
 try {
   const initialized = await request(1, "initialize", {
     protocolVersion: "2025-06-18",
-    capabilities: {},
+    capabilities: interactive ? { elicitation: {} } : {},
     clientInfo: { name: "chatgpt-browser-bridge-smoke", version: "1" },
   });
   if (initialized.error) throw new Error(`MCP initialize failed: ${initialized.error.message}`);
@@ -180,6 +209,7 @@ try {
     throw new Error("Chrome smoke did not return the expected fixture title and backend");
   }
 
+  console.log("example_consent=" + await consent.complete());
   console.log("mcp_initialized=true");
   console.log("js_tool_discovered=true");
   console.log("chrome_backend_available=true");
@@ -189,6 +219,7 @@ try {
   if (stderr) console.error(`browserjack_stderr=${stderr}`);
   process.exitCode = 1;
 } finally {
+  consent.close();
   clearTimeout(timeout);
   child.stdin.end();
   lines.close();
