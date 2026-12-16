@@ -28,7 +28,15 @@ export function publicOrigin(value) {
       !/^[a-z0-9.-]+$/.test(host) || !host.includes(".") || host.endsWith(".") ||
       host.endsWith(".local") || host.endsWith(".internal") ||
       host === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
-      url.search || url.hash || url.href.length > 2048) throw Error("URL_NOT_ALLOWED");
+      /[\x00-\x20\x7f\\]/.test(value)) throw Error("URL_NOT_ALLOWED");
+  if (url.href.length > 2048 ||
+      (url.hash && !/^#[a-zA-Z0-9_-]{1,128}$/.test(url.hash))) throw Error("URL_NOT_ALLOWED");
+  // Permit public search, filtering and paging. Do not carry tokens or redirect URLs.
+  for (const [key, term] of url.searchParams) {
+    if (!/^(q|query|search|page|offset|limit|sort|order|filter|lang|category|tab|view|id)$/i.test(key) ||
+        !/^[\p{L}\p{M}\p{N} _.,-]{1,256}$/u.test(term) ||
+        /(?:[A-Za-z0-9_-]{32,}|(?:bearer|password|token|secret|api[_-]?key)\b)/i.test(term)) throw Error("URL_NOT_ALLOWED");
+  }
   return url.origin;
 }
 function assertOrigin(value) {
@@ -40,15 +48,26 @@ const labels = value => typeof value === "string" && /^[^\x00-\x1f\x7f]{1,160}$/
 const exact = (obj, fields) => Object.keys(obj).sort().join(",") === fields;
 const bounded = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
 
+const simpleSelector = value => typeof value === "string" && value.trim() === value &&
+  /^[a-zA-Z0-9.#_\- \[\]="' >]{1,512}$/.test(value) && !value.includes(">>");
+
 function validAction(a) {
   if (!a || typeof a !== "object" || Array.isArray(a)) return false;
   switch (a.kind) {
+    case "navigate": return exact(a,"kind,url") && Boolean(publicOrigin(a.url));
+    case "reload": return exact(a,"kind");
+    case "double_click": return exact(a,"kind,label,role") && labels(a.label) &&
+      ["button","radio","tab","menuitem"].includes(a.role);
+    case "wait_visible": return exact(a,"kind,label,role") && labels(a.label) &&
+      ["heading","button","link","textbox","checkbox","combobox","tab","radio","menuitem"].includes(a.role);
+    case "set_checked": return exact(a,"checked,kind,label") && labels(a.label) && typeof a.checked === "boolean";
     case "click": return exact(a,"kind,label,role") && labels(a.label) &&
       ["button","link","radio","tab","menuitem"].includes(a.role);
-    case "press": return exact(a,"key,kind") &&
+    case "click_selector": return exact(a,"kind,selector") && simpleSelector(a.selector);
+    case "press": return (exact(a,"key,kind") || (exact(a,"key,kind,selector") && simpleSelector(a.selector))) &&
       ["Tab","Shift+Tab","ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Escape","Enter","Space","Home","End"].includes(a.key);
     case "scroll": return exact(a,"direction,kind,pixels") &&
-      ["up","down"].includes(a.direction) && bounded(a.pixels,1,1500);
+      ["up","down","left","right"].includes(a.direction) && bounded(a.pixels,1,1500);
     case "select": return exact(a,"kind,label,option") && labels(a.label) && labels(a.option);
     case "upload": return exact(a,"fileId,kind,label") && labels(a.label) &&
       typeof a.fileId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(a.fileId);
@@ -86,12 +105,17 @@ export function validateDevKitAction(value) {
     const target = {op:value.op, origin:assertOrigin(value.origin), tabId:value.tabId};
     if (value.op === "action" && exact(value,"action,op,origin,requestId,tabId") &&
         typeof value.requestId === "string" && REQUEST_ID.test(value.requestId) && validAction(value.action)) {
+      if (value.action.kind === "navigate" && publicOrigin(value.action.url) !== target.origin)
+        throw Error("URL_NOT_ALLOWED");
       return {...target,requestId:value.requestId,action:value.action};
     }
     if (value.op === "screenshot") {
       if (exact(value,"op,origin,tabId")) return target;
+      if (exact(value,"fullPage,op,origin,tabId") && typeof value.fullPage === "boolean") {
+        return {...target,fullPage:value.fullPage};
+      }
       const clip = value.clip;
-      if (exact(value,"clip,op,origin,tabId") && clip && exact(clip,"height,width,x,y") &&
+      if ((exact(value,"clip,op,origin,tabId") || (exact(value,"clip,fullPage,op,origin,tabId") && value.fullPage === false)) && clip && exact(clip,"height,width,x,y") &&
           bounded(clip.x,0,10000) && bounded(clip.y,0,10000) &&
           bounded(clip.width,1,1200) && bounded(clip.height,1,1200)) return {...target,clip};
     }
@@ -102,9 +126,12 @@ export function validateDevKitAction(value) {
       value.origins.every(origin => typeof origin === "string" && origin === publicOrigin(origin))) {
     return { op: "tabs_list", origins: [...new Set(value.origins)] };
   }
-  if (value.op === "read" && keys.join(",") === "op,origin,tabId"
+  if (value.op === "read" &&
+      keys.every(k=>["op","origin","tabId","offset","selector"].includes(k)) &&
+      (value.offset === undefined || bounded(value.offset,0,1000000)) &&
+      (value.selector === undefined || simpleSelector(value.selector))
       && typeof value.tabId === "string" && TAB_ID.test(value.tabId)) {
-    return { op: "read", tabId: value.tabId, origin: assertOrigin(value.origin) };
+    return { op: "read", tabId: value.tabId, origin: assertOrigin(value.origin), ...(value.offset !== undefined ? {offset:value.offset} : {}), ...(value.selector ? {selector:value.selector} : {}) };
   }
   if (value.op === "navigate" && keys.join(",") === "op,requestId,url"
       && typeof value.requestId === "string" && REQUEST_ID.test(value.requestId)) {
@@ -112,14 +139,16 @@ export function validateDevKitAction(value) {
     return { op: "navigate", requestId: value.requestId, url: value.url };
   }
   if ((value.op === "click" || value.op === "fill") &&
-      keys.join(",") === (value.op === "click" ? "label,op,origin,requestId,tabId" : "label,op,origin,requestId,tabId,value") &&
+      (value.op === "click" ? exact(value,"label,op,origin,requestId,tabId") :
+        exact(value,"label,op,origin,requestId,tabId,value") ||
+        (exact(value,"label,op,origin,requestId,selector,tabId,value") && simpleSelector(value.selector))) &&
       typeof value.tabId === "string" && TAB_ID.test(value.tabId) &&
       typeof value.requestId === "string" && REQUEST_ID.test(value.requestId) &&
       typeof value.label === "string" && /^[^\x00-\x1f\x7f]{1,160}$/.test(value.label) && value.label.trim() === value.label) {
     const target = { tabId: value.tabId, origin: assertOrigin(value.origin), label: value.label, requestId: value.requestId };
     if (value.op === "click") return { op: "click", ...target };
     if (typeof value.value === "string" && value.value.length <= 2000 &&
-        /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/.test(value.value)) return { op: "fill", ...target, value: value.value };
+        /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/.test(value.value)) return { op: "fill", ...target, value: value.value, ...(value.selector ? {selector:value.selector}:{}) };
   }
   throw Error("INVALID_REQUEST");
 }
@@ -213,23 +242,53 @@ await (async () => {
       await check();
       result = {tabId:request.tabId,origin:request.origin,title};
       if (request.op === "screenshot") {
-        const image = await tab.screenshot(request.clip ? {clip:request.clip} : {});
+        const image = await tab.screenshot(request.clip ? {clip:request.clip} : request.fullPage ? {fullPage:true} : {});
         await check();
         await nodeRepl.emitImage(image);
       } else {
         const a = request.action;
         switch (a.kind) {
+          case "navigate":
+          case "reload": {
+            await check();
+            if (a.kind === "navigate") await tab.goto(a.url);
+            else await tab.reload();
+            await check();
+            result.title = String(await tab.title()).slice(0,200);
+            break;
+          }
+          case "wait_visible": {
+            const field = tab.playwright.getByRole(a.role,{name:a.label,exact:true});
+            await field.waitFor({state:"visible",timeoutMs:timeoutMs()});
+            await target(field);
+            break;
+          }
+          case "set_checked": {
+            const field = await target(tab.playwright.getByRole("checkbox",{name:a.label,exact:true})
+              .and(tab.playwright.locator('input[type=checkbox]:enabled:not([aria-disabled=true])')));
+            await field.setChecked(a.checked,{timeoutMs:timeoutMs()});
+            await check();
+            if (await field.evaluate(el => el.checked) !== a.checked) throw Error("INTERACTION_RECEIPT_MISSING");
+            break;
+          }
+          case "click_selector":
+          case "double_click":
           case "click": {
-            const field = await target(tab.playwright.getByRole(a.role,{name:a.label,exact:true}));
+            const field = await target(a.kind === "click_selector"
+              ? tab.playwright.locator("css=" + a.selector).and(tab.playwright.locator('button:enabled, a[href], [role="button"], [role="tab"], [role="radio"], [role="menuitem"]'))
+              : tab.playwright.getByRole(a.role,{name:a.label,exact:true}));
             const permitted = await field.evaluate(element => {
-              if (element.closest("form") && ["submit","reset"].includes(element.type)) return false;
+              if (element.closest('button[type="submit"],button[type="reset"],[aria-disabled="true"]') ||
+                  (element.form && ["submit","reset"].includes(element.type)) ||
+                  element.closest("form button:not([type])")) return false;
               if (element.matches("input[type=file],input[type=password],input[type=image]")) return false;
               const link = element.closest("a[href]");
               return !link || (!link.hasAttribute("download") && new URL(link.href).origin === location.origin);
             });
             if (!permitted) throw Error("INTERACTION_TARGET_NOT_ALLOWED");
             await check();
-            await field.click({timeoutMs:timeoutMs()});
+            if (a.kind === "double_click") await field.dblclick({timeoutMs:timeoutMs()});
+            else await field.click({timeoutMs:timeoutMs()});
             break;
           }
           case "select": {
@@ -238,7 +297,9 @@ await (async () => {
             break;
           }
           case "press": {
-            const field = await target(tab.playwright.locator(":focus:not(input[type=password]):not(input[type=file])"));
+            const field = await target(a.selector
+              ? tab.playwright.locator("css=" + a.selector).and(tab.playwright.locator('button:enabled,input[type=text]:enabled,textarea:enabled,select:enabled,[role="tab"]'))
+              : tab.playwright.locator(":focus:not(input[type=password]):not(input[type=file])"));
             if (["Enter","Space"].includes(a.key) && await field.evaluate(element =>
               Boolean(element.closest("form,a[href],input[type=file],input[type=password]")))) {
               throw Error("INTERACTION_TARGET_NOT_ALLOWED");
@@ -250,7 +311,9 @@ await (async () => {
           case "scroll": {
             const viewport = await tab.playwright.evaluate(() => ({x:Math.floor(innerWidth/2),y:Math.floor(innerHeight/2)}));
             await check();
-            await tab.cua.scroll({...viewport,scrollX:0,scrollY:a.direction === "down" ? a.pixels : -a.pixels});
+            const amount = ["down","right"].includes(a.direction) ? a.pixels : -a.pixels;
+            const horizontal = ["left","right"].includes(a.direction);
+            await tab.cua.scroll({...viewport,scrollX:horizontal?amount:0,scrollY:horizontal?0:amount});
             break;
           }
           case "upload": {
@@ -280,20 +343,27 @@ await (async () => {
         result.kind = a.kind;
       }
     } else if (request.op === "read") {
-      const [title, snapshot] = await Promise.all([tab.title(), tab.playwright.domSnapshot()]);
+      const element = request.selector ? tab.playwright.locator("css=" + request.selector) : undefined;
+      if (element && (await element.count() !== 1 || !await element.isVisible())) throw Error("AMBIGUOUS_TARGET");
+      if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
+      requireTime();
+      const [title, snapshot] = await Promise.all([tab.title(), element
+        ? element.innerText({timeoutMs: Math.max(1,deadlineAt-Date.now())})
+        : tab.playwright.domSnapshot()]);
       if (typeof snapshot !== "string" || /^(?:Error:|Tool error:|Browser Use rejected this action)/i.test(snapshot.trimStart())) {
         throw Error("INVALID_BROWSER_SNAPSHOT");
       }
       if (origin(await tab.url()) !== request.origin) throw Error("TAB_ORIGIN_CHANGED");
       result = { tabId: request.tabId, origin: request.origin,
-        title: String(title).slice(0, 200), text: String(snapshot).slice(0, 8000) };
+        title: String(title).slice(0, 200), text: String(snapshot).slice(request.offset ?? 0, (request.offset ?? 0) + 8000) };
     } else {
       const click = request.op === "click";
       const selector = click
         ? 'input[type="checkbox" i]:enabled:not([aria-disabled="true"])'
         : ':is(input[type="text" i], input:not([type]), textarea):enabled:not([readonly], [aria-disabled="true"], [autocomplete*="password" i], [autocomplete*="one-time-code" i], [autocomplete*="cc-" i])';
-      const field = tab.playwright.getByRole(click ? "checkbox" : "textbox", { name: request.label, exact: true })
+      const labelled = tab.playwright.getByRole(click ? "checkbox" : "textbox", { name: request.label, exact: true })
         .and(tab.playwright.locator(selector));
+      const field = request.selector ? labelled.and(tab.playwright.locator("css=" + request.selector)) : labelled;
       const eligible = await field.count() === 1 && await field.isVisible() && (click || await field.evaluate(element => {
         const identity = [element.id, element.getAttribute("name"), element.getAttribute("aria-label"),
           element.getAttribute("placeholder"), element.getAttribute("autocomplete"),
